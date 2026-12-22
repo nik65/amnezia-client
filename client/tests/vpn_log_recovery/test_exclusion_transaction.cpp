@@ -114,6 +114,87 @@ private slots:
         QCOMPARE(f.runRoutes(), Uncertain);
         QVERIFY(f.calls.size() >= 4);
     }
+    void phaseVerificationIsPartOfTheCommit_data() {
+        QTest::addColumn<bool>("firewall");
+        QTest::addColumn<int>("failPhase");
+        QTest::addColumn<bool>("failUndo");
+        for (bool firewall : {false, true}) {
+            for (int i = 0; i <= 2; ++i) {
+                const auto id = QByteArray(firewall ? "ks" : "routes") + QByteArray::number(i);
+                QTest::newRow(id.constData()) << firewall << i << false;
+            }
+            QTest::newRow(firewall ? "ks-undo" : "routes-undo") << firewall << 2 << true;
+        }
+    }
+    void phaseVerificationIsPartOfTheCommit() {
+        QFETCH(bool, firewall);
+        QFETCH(int, failPhase);
+        QFETCH(bool, failUndo);
+        Fixture f;
+        int phases = 0;
+        bool active = false, badScope = false;
+        QStringList order;
+        const auto phase = [&](auto writes) {
+            if (active) badScope = true;
+            active = true;
+            ++phases;
+            const bool result = writes();
+            active = false;
+            order.append("verify");
+            return result && phases != failPhase && (!failUndo || phases < 3);
+        };
+        const auto permit = [&](const QStringList& routes) {
+            if (active) badScope = true;
+            order.append("fw");
+            return f.mutate("fw", "", routes);
+        };
+        auto operation = [&](const QString& kind, const QString& route) {
+            if (!active) badScope = true;
+            order.append(kind);
+            return f.mutate(kind, route);
+        };
+        auto add = [&](const QString& route) { return operation("add", route); };
+        auto del = [&](const QString& route) { return operation("del", route); };
+        const auto result = firewall ? replace(f.before, f.after, permit, add, del, phase)
+                                     : replaceRoutes(f.before, f.after, add, del, phase);
+        QCOMPARE(result, failUndo ? Uncertain : failPhase ? RolledBack : Updated);
+        QVERIFY(!active && !badScope && !f.leak);
+        const auto& final = failPhase ? f.before : f.after;
+        QCOMPARE(f.routes, QSet<QString>(final.begin(), final.end()));
+        if (firewall && !failUndo) QCOMPARE(f.permits, f.routes);
+        if (firewall && failUndo) QCOMPARE(f.permits, QSet<QString>({"local"}));
+        if (!failPhase) {
+            QCOMPARE(phases, 2);
+            if (firewall) {
+                QCOMPARE(order, QStringList({"fw", "del", "del", "verify", "add", "add", "verify", "fw"}));
+            } else {
+                QCOMPARE(order, QStringList({"add", "add", "verify", "del", "del", "verify"}));
+            }
+        }
+        if (!firewall && failPhase == 1) QVERIFY(!f.calls.contains("del:old1"));
+    }
+    void failedWriteClosesPhaseBeforeUndo() {
+        Fixture f;
+        f.failAt = 2;
+        f.failAfter = true;
+        int opened = 0, closed = 0;
+        bool nested = false;
+        auto phase = [&](auto writes) {
+            if (opened != closed) nested = true;
+            ++opened;
+            const bool ok = writes();
+            ++closed;
+            return ok;
+        };
+        const auto result = replaceRoutes(f.before, f.after,
+            [&](const QString& route) { return f.mutate("add", route); },
+            [&](const QString& route) { return f.mutate("del", route); }, phase);
+        QCOMPARE(result, RolledBack);
+        QCOMPARE(opened, 2);
+        QCOMPARE(closed, 2);
+        QVERIFY(!nested);
+        QCOMPARE(f.routes, QSet<QString>(f.before.begin(), f.before.end()));
+    }
     void routeOnlyEqualPoliciesDoNotTouchBackend() {
         Fixture f; f.after = f.before;
         QCOMPARE(f.runRoutes(), Updated);

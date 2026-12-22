@@ -1,5 +1,7 @@
 #include <QtTest>
 #include <QElapsedTimer>
+#include <QScopedValueRollback>
+#include <functional>
 #include <QJsonObject>
 #include <QThread>
 #include <QTimer>
@@ -23,10 +25,14 @@ QString digest(char value) { return QStringLiteral("sha256:") + QString(64, valu
 
 // Inert dependencies surround the exact production methods included below.
 // No live protocol, installer, service, route, DNS or firewall is invoked.
+class VpnConnection;
+thread_local const VpnConnection* activeWindowsRouteUpdate = nullptr;
 class VpnConnection : public QObject {
 public:
     enum class ManagedRouteUpdateResult { Updated, ReconnectRequired, ReconnectDeferred, RuntimeUncertain };
     QJsonObject m_vpnConfiguration;
+    QSharedPointer<QObject> m_vpnProtocol = QSharedPointer<QObject>::create();
+    std::function<void()> duringMutation;
     QString m_serverId = "server-a";
     quint64 m_connectionEpoch = 1;
     quint64 m_latestManagedRouteReconcileGeneration = 0;
@@ -73,7 +79,12 @@ public:
                 const QVariantMap&, const QStringList&, bool*) const;
     ManagedRouteUpdateResult updateManagedSplitTunnelRoutes(RouteMode, const QStringList& oldRoutes,
                 const QStringList&, const QVariantMap&) {
-        ++mutations; oldMutationRoutes = oldRoutes; return nextMutationResult;
+        ++mutations;
+        oldMutationRoutes = oldRoutes;
+        auto callback = std::move(duringMutation);
+        duringMutation = {};
+        if (callback) callback();
+        return nextMutationResult;
     }
     struct ManagedRouteRuntimeSnapshot {
         bool confirmed; RouteMode mode; QStringList installedRoutes;
@@ -111,6 +122,73 @@ public:
 class WorkerRecoveryTests : public QObject {
     Q_OBJECT
 private slots:
+#ifdef Q_OS_WIN
+    void retiredConnectionCannotCommitOrRecoverFromLateReply() {
+        using Result = VpnConnection::ManagedRouteUpdateResult;
+        for (const auto reply : {Result::Updated, Result::RuntimeUncertain, Result::ReconnectRequired}) {
+            for (int change = 0; change < 5; ++change) {
+                VpnConnection worker;
+                worker.nextMutationResult = reply;
+                worker.duringMutation = [&] {
+                    if (change == 0) ++worker.m_connectionEpoch;
+                    if (change == 1) worker.m_serverId = "server-b";
+                    if (change == 2) worker.m_connectionState = Vpn::ConnectionState::Reconnecting;
+                    if (change == 3) worker.m_vpnProtocol = QSharedPointer<QObject>::create();
+                    if (change == 4) worker.m_vpnConfiguration.insert("routeConnectionNonce", "next");
+                    worker.m_authoritativeManagedRoutes = {"10.31.0.9"};
+                    worker.m_authoritativeManagedRouteBaseRevision = 7;
+                };
+                worker.reconcile({"10.31.0.2"});
+                QCOMPARE(worker.mutations, 1);
+                QVERIFY(!worker.receipt.updated && !worker.receipt.scheduled);
+                QCOMPARE(worker.m_authoritativeManagedRouteBaseRevision, quint64(7));
+                QCOMPARE(worker.m_authoritativeManagedRoutes, QStringList({"10.31.0.9"}));
+                QVERIFY(worker.m_hasAuthoritativeManagedRouteBase);
+                QCOMPARE(worker.restarts, 0);
+                QVERIFY(!worker.m_managedRouteReconnectGate.pending());
+            }
+        }
+    }
+    void changedBaseDuringNativeCallCannotBeAcknowledged() {
+        VpnConnection worker;
+        worker.nextMutationResult = VpnConnection::ManagedRouteUpdateResult::Updated;
+        worker.duringMutation = [&] { ++worker.m_authoritativeManagedRouteBaseRevision; };
+        worker.reconcile({"10.31.0.2"});
+        QCOMPARE(worker.mutations, 1);
+        QVERIFY(!worker.receipt.updated);
+        QVERIFY(!worker.m_hasAuthoritativeManagedRouteBase);
+        QCOMPARE(worker.restarts, 1);
+    }
+    void nestedReconcileCannotStartASecondWrite() {
+        VpnConnection worker;
+        worker.nextMutationResult = VpnConnection::ManagedRouteUpdateResult::Updated;
+        worker.duringMutation = [&] {
+            worker.reconcile({"10.31.0.3"});
+            QVERIFY(!worker.receipt.accepted && !worker.receipt.updated);
+            QCOMPARE(worker.mutations, 1);
+        };
+        worker.reconcile({"10.31.0.2"});
+        QCOMPARE(worker.mutations, 1);
+        QCOMPARE(worker.m_authoritativeManagedRouteBaseRevision, quint64(2));
+        QVERIFY(worker.receipt.accepted && worker.receipt.updated);
+        QVERIFY(!activeWindowsRouteUpdate);
+    }
+    void prepareNewerDesiredDuringAckDoesNotLoseIt() {
+        VpnConnection worker;
+        worker.nextMutationResult = VpnConnection::ManagedRouteUpdateResult::Updated;
+        worker.duringMutation = [&] {
+            worker.prepareManagedRouteConnectionSnapshot(2, "server-a", int(worker.actualMode),
+                    {"10.31.0.3"}, "3", digest('c'), {});
+        };
+        worker.reconcile({"10.31.0.2"});
+        QCOMPARE(worker.mutations, 1);
+        QCOMPARE(worker.restarts, 0);
+        QVERIFY(worker.receipt.updated);
+        QCOMPARE(worker.m_authoritativeManagedRoutes, QStringList({"10.31.0.2"}));
+        QCOMPARE(worker.m_preparedManagedRoutes, QStringList({"10.31.0.3"}));
+        QCOMPARE(worker.m_preparedManagedRoutePolicyRevision, QString("3"));
+    }
+#endif
     void equal1266RuleReceiptDoesNotMutateOrRestart() {
         VpnConnection worker;
         QStringList routes;

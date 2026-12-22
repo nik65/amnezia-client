@@ -41,6 +41,11 @@ class DeactivateBackend final : public WireguardUtils {
     if (route == failedRoute && failedRouteAttempts++ == 0) return false;
     return true;
   }
+  QSet<IPAddress> deleteExclusionRoutesOnShutdown(const QList<IPAddress>& routes) override {
+    ++shutdownCalls;
+    return WireguardUtils::deleteExclusionRoutesOnShutdown(routes);
+  }
+  int shutdownCalls = 0;
   bool excludeLocalNetworks(const QList<IPAddress>&) override { return true; }
 
   const QString failedRoute = QStringLiteral("10.31.0.1/32");
@@ -77,6 +82,11 @@ class DeactivateDaemon final : public Daemon {
   int exclusionReferences(const QString& route) const {
     return m_excludedAddrSet.value(IPAddress(route));
   }
+  void addOwned(int count) {
+    for (int i = 0; i < count; ++i)
+      m_excludedAddrSet.insert(IPAddress(QHostAddress(0x0a500001u + i)), 1);
+  }
+  int ownedCount() const { return m_excludedAddrSet.size(); }
   int connectionCount() const { return m_connections.size(); }
 
   DeactivateBackend backend;
@@ -87,6 +97,39 @@ class DaemonDeactivateCleanupTests final : public QObject {
   Q_OBJECT
 
  private slots:
+  void shutdownKeepsUnconfirmedOnly_data() {
+    QTest::addColumn<int>("total");
+    QTest::newRow("small") << 256;
+    QTest::newRow("boundary") << 257;
+    QTest::newRow("large") << 3540;
+  }
+  void shutdownKeepsUnconfirmedOnly() {
+    QFETCH(int, total);
+    DeactivateDaemon daemon;
+    daemon.addOwned(total - 2);
+    QSignalSpy notices(&daemon, &Daemon::disconnected);
+    QVERIFY(!daemon.deactivate(true));
+#ifdef Q_OS_WINDOWS
+    QCOMPARE(daemon.backend.shutdownCalls, 1);
+#else
+    QCOMPARE(daemon.backend.shutdownCalls, int(total > 256));
+#endif
+    QCOMPARE(daemon.backend.deletedExclusionRoutes.size(), total);
+    QCOMPARE(daemon.ownedCount(), 1);
+    QCOMPARE(daemon.exclusionReferences(daemon.backend.failedRoute), 1);
+    QCOMPARE(daemon.backend.deleteInterfaceCalls, 0);
+    QCOMPARE(notices.size(), 0);
+    QVERIFY(daemon.deactivate(true));
+    QCOMPARE(daemon.ownedCount(), 0);
+    QCOMPARE(daemon.backend.deletedExclusionRoutes.size(), total + 1);
+#ifdef Q_OS_WINDOWS
+    QCOMPARE(daemon.backend.shutdownCalls, 2);
+#else
+    QCOMPARE(daemon.backend.shutdownCalls, int(total > 256));
+#endif
+    QCOMPARE(daemon.backend.deleteInterfaceCalls, 1);
+    QCOMPARE(notices.size(), 1);
+  }
   void failedExclusionCleanupRetainsOnlyFailedOwnershipUntilRetry() {
     DeactivateDaemon daemon;
 

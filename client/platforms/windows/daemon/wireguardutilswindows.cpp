@@ -15,6 +15,7 @@
 #include <QCryptographicHash>
 #include <QRegularExpression>
 #include <QScopeGuard>
+#include <QThread>
 
 #include "leakdetector.h"
 #include "logger.h"
@@ -430,6 +431,15 @@ bool WireguardUtilsWindows::deleteExclusionRoute(const IPAddress& prefix) {
   return m_routeMonitor->deleteExclusionRoute(prefix);
 }
 
+QSet<IPAddress> WireguardUtilsWindows::deleteExclusionRoutesOnShutdown(
+    const QList<IPAddress>& routes) {
+  if (QThread::currentThread() != thread() || !m_routeMonitor ||
+      m_routeMonitor->thread() != thread()) return {};
+  if (!m_configuredPeers.isEmpty())
+    return WireguardUtils::deleteExclusionRoutesOnShutdown(routes);
+  return m_routeMonitor->deleteExclusionRoutesOnShutdown(routes);
+}
+
 amnezia::exclusionPolicy::Result WireguardUtilsWindows::replaceExclusionPolicy(
     const InterfaceConfig& before, const InterfaceConfig& after) {
   if (!m_routeMonitor || !m_tunnel.isRunning() ||
@@ -445,12 +455,22 @@ amnezia::exclusionPolicy::Result WireguardUtilsWindows::replaceExclusionPolicy(
   const auto removeRoute = [&](const QString& route) {
     return m_routeMonitor->deleteExclusionRoute(IPAddress(route));
   };
+  // Batch only live replacements. During activation the tunnel interface
+  // is still settling and there is no connected policy to replace.
+  const auto phase = [this](const auto& writes) {
+    if (!m_routeMonitor || !m_routeMonitor->beginExclusionBatch()) return false;
+    auto close = qScopeGuard([this] { m_routeMonitor->finishExclusionBatch(); });
+    const bool written = writes();
+    close.dismiss();
+    const bool verified = m_routeMonitor->finishExclusionBatch();
+    return written && verified;
+  };
   if (!before.m_killSwitchEnabled) {
     // KillSwitch-off has no deny fence. Keep this transition route-only and
     // preserve old bypasses until every new route has native readback.
     return amnezia::exclusionPolicy::replaceRoutes(
         before.m_excludedAddresses, after.m_excludedAddresses, addRoute,
-        removeRoute);
+        removeRoute, phase);
   }
   if (!m_firewall) {
     return amnezia::exclusionPolicy::Unsupported;
@@ -462,7 +482,7 @@ amnezia::exclusionPolicy::Result WireguardUtilsWindows::replaceExclusionPolicy(
         guarded.m_excludedAddresses = exclusions;
         return m_firewall->enablePeerTraffic(guarded);
       },
-      addRoute, removeRoute);
+      addRoute, removeRoute, phase);
 }
 
 bool WireguardUtilsWindows::excludeLocalNetworks(

@@ -7,7 +7,8 @@
 #include "daemon/exclusionpolicytransaction.h"
 #include <QPointer>
 #include <QUuid>
-#ifdef Q_OS_ANDROID
+#include <QElapsedTimer>
+#if defined(Q_OS_ANDROID) || defined(Q_OS_WIN)
 #include <QScopedValueRollback>
 #endif
 
@@ -57,6 +58,11 @@ using namespace ProtocolUtils;
 
 namespace
 {
+#ifdef Q_OS_WIN
+// QtRO enters an event loop while waiting. A worker can still receive a
+// disconnect, a newer desired snapshot, or a second reconciliation there.
+thread_local const VpnConnection *activeWindowsRouteUpdate = nullptr;
+#endif
 constexpr int maxIncrementalManagedRouteDelta = 256;
 constexpr int incrementalManagedRouteIpcTimeoutMs = 5000;
 constexpr int killSwitchIpcTimeoutMs = 1000;
@@ -1171,6 +1177,9 @@ static QString androidDiscoveryComponent(const QJsonObject &configuration)
 
 void VpnConnection::flushManagedRouteReconnect()
 {
+#ifdef Q_OS_WIN
+    if (activeWindowsRouteUpdate == this) return; // Recheck after the native receipt.
+#endif
     if (!m_managedRouteReconnectGate.pending()) {
         return;
     }
@@ -1617,25 +1626,70 @@ VpnConnection::ManagedRouteUpdateResult VpnConnection::updateManagedSplitTunnelR
     if (addedRoutes.isEmpty() && removedRoutes.isEmpty()) {
         return finish(ManagedRouteUpdateResult::Updated, Reason::EmptyDelta);
     }
-    if (addedRoutes.size() + removedRoutes.size() > maxIncrementalManagedRouteDelta) {
+    const bool wireGuardFamily = ContainerUtils::isAwgContainer(m_container) || m_container == DockerContainer::WireGuard;
+    // Windows replaces two independently validated, bounded snapshots in one
+    // transaction. Keep the incremental batch limit for every other path.
+#ifdef Q_OS_WIN
+    const bool transactionalReplace = wireGuardFamily;
+#else
+    constexpr bool transactionalReplace = false;
+#endif
+    if (!transactionalReplace && addedRoutes.size() + removedRoutes.size() > maxIncrementalManagedRouteDelta) {
         qInfo() << "VpnConnection: managed route delta is too large for a safe incremental update";
         return finish(ManagedRouteUpdateResult::ReconnectRequired, Reason::DeltaLimit);
     }
 
-    if (ContainerUtils::isAwgContainer(m_container) || m_container == DockerContainer::WireGuard) {
+    if (wireGuardFamily) {
 #ifdef Q_OS_WIN
         const QString nonce = m_vpnConfiguration.value("routeConnectionNonce").toString();
         if (nonce.isEmpty()) return finish(ManagedRouteUpdateResult::ReconnectRequired, Reason::NonceMissing);
         static_assert(exclusionPolicy::Unsupported == 0 && exclusionPolicy::Updated == 1
                       && exclusionPolicy::RolledBack == 2 && exclusionPolicy::Uncertain == 3
                       && exclusionPolicy::Rejected == 4, "Native diagnostic mapping must match IPC results");
+        // Source discovery and waitForFinished both process queued events.
+        // Keep one request on the wire and never retry a timed-out write.
+        const auto epoch = m_connectionEpoch;
+        const auto revision = m_authoritativeManagedRouteBaseRevision;
+        const auto protocol = m_vpnProtocol.toWeakRef();
+        const auto current = [&] {
+            return QThread::currentThread() == thread() && !QThread::currentThread()->isInterruptionRequested()
+                    && epoch == m_connectionEpoch && revision == m_authoritativeManagedRouteBaseRevision
+                    && m_connectionState == Vpn::ConnectionState::Connected
+                    && !protocol.isNull() && protocol == m_vpnProtocol
+                    && nonce == m_vpnConfiguration.value("routeConnectionNonce").toString();
+        };
+        // Large replacements validate the full native snapshot, even if
+        // few routes changed. Small requests retain the current IPC bound.
+        // Both phases may verify thousands of rows. A late reply still belongs
+        // to this single request while the session and base revision are current.
+        constexpr int largeReplaceTimeoutMs = 60000;
+        constexpr int waitSliceMs = 150;
+        const bool large = addedCount + removedCount > maxIncrementalManagedRouteDelta
+                || normalizedOldRoutes.size() > maxIncrementalManagedRouteDelta
+                || normalizedNewRoutes.size() > maxIncrementalManagedRouteDelta;
+        const int budgetMs = large ? largeReplaceTimeoutMs : incrementalManagedRouteIpcTimeoutMs;
         bool attempted = false;
         const int result = IpcClient::withInterface(
                 [&](QSharedPointer<IpcInterfaceReplica> iface) -> int {
+                    if (!current() || !iface->isReplicaValid()) return exclusionPolicy::Unsupported;
+                    QElapsedTimer elapsed;
+                    elapsed.start();
                     attempted = true;
                     auto reply = iface->replaceManagedExclusions(nonce, normalizedOldRoutes, normalizedNewRoutes);
-                    if (!reply.waitForFinished(incrementalManagedRouteIpcTimeoutMs)
-                        || reply.error() != QRemoteObjectPendingCall::NoError) return exclusionPolicy::Uncertain;
+                    while (current() && iface->isReplicaValid() && !reply.isFinished()) {
+                        const auto remaining = budgetMs - elapsed.elapsed();
+                        if (remaining <= 0) break;
+                        if (reply.waitForFinished(int(qMin<qint64>(remaining, waitSliceMs)))) break;
+                    }
+                    const bool stillCurrent = current();
+                    const bool finished = reply.isFinished();
+                    const bool transportOk = finished && iface->isReplicaValid()
+                            && reply.error() == QRemoteObjectPendingCall::NoError;
+                    qInfo() << "VpnConnection: managed-route IPC schema=1"
+                            << "elapsedMs=" << elapsed.elapsed() << "budgetMs=" << budgetMs
+                            << "finished=" << finished << "transportOk=" << transportOk
+                            << "current=" << stillCurrent;
+                    if (!stillCurrent || !transportOk) return exclusionPolicy::Uncertain;
                     return reply.returnValue();
                 }, []() { return int(exclusionPolicy::Unsupported); });
         nativeAttempted = attempted;
@@ -1726,6 +1780,19 @@ void VpnConnection::reconcileManagedSplitTunnelRoutes(
                 0, QString(), QString());
         return;
     }
+#ifdef Q_OS_WIN
+    if (activeWindowsRouteUpdate == this) {
+        // A duplicate must not terminate the pending request. Reject a
+        // distinct nested request without advancing the active generation.
+        if (generation != m_latestManagedRouteReconcileGeneration) {
+            emit managedSplitTunnelRoutesReconciled(
+                    generation, m_connectionEpoch, m_serverId, false, false, false,
+                    static_cast<int>(RouteMode::VpnAllSites), QStringList(),
+                    0, QString(), QString());
+        }
+        return;
+    }
+#endif
     const bool generationAccepted = generation > m_latestManagedRouteReconcileGeneration;
     if (generationAccepted) {
         m_latestManagedRouteReconcileGeneration = generation;
@@ -1839,8 +1906,35 @@ void VpnConnection::reconcileManagedSplitTunnelRoutes(
                    << "desiredEqualsApplied=" << diagnostic.desiredEqualsApplied;
 
     } else if (runtimeContextMatches) {
-        updateResult = updateManagedSplitTunnelRoutes(
-                requestedMode, oldRoutes, newRoutes, localSites);
+#ifdef Q_OS_WIN
+        const auto protocol = m_vpnProtocol.toWeakRef();
+        const auto nonce = m_vpnConfiguration.value("routeConnectionNonce");
+        {
+            QScopedValueRollback<const VpnConnection *> guard(activeWindowsRouteUpdate, this);
+#endif
+            updateResult = updateManagedSplitTunnelRoutes(
+                    requestedMode, oldRoutes, newRoutes, localSites);
+#ifdef Q_OS_WIN
+        }
+        // A nested disconnect or shutdown owns the next state. A late reply
+        // must neither acknowledge nor invalidate a replacement session.
+        if (QThread::currentThread() != thread() || QThread::currentThread()->isInterruptionRequested()
+            || expectedConnectionEpoch != m_connectionEpoch || expectedServerId != m_serverId
+            || m_connectionState != Vpn::ConnectionState::Connected
+            || protocol.isNull() || protocol != m_vpnProtocol
+            || nonce != m_vpnConfiguration.value("routeConnectionNonce")) {
+            qInfo() << "VpnConnection: discarded managed-route reply for retired session";
+            return;
+        }
+        if (generation != m_latestManagedRouteReconcileGeneration
+            || expectedBaseRevision != m_authoritativeManagedRouteBaseRevision
+            || !m_hasAuthoritativeManagedRouteBase) {
+            updateResult = ManagedRouteUpdateResult::RuntimeUncertain;
+        }
+        if (m_managedRouteReconnectGate.pending()) {
+            QTimer::singleShot(0, this, &VpnConnection::flushManagedRouteReconnect);
+        }
+#endif
     }
 
     // Scalar diagnostics distinguish context drift from native update fallback.
@@ -3093,6 +3187,17 @@ void VpnConnection::disconnectFromVpn()
     const quint64 requestToken = m_migrationTeardownRequestToken;
     m_migrationTeardownRequestToken = 0;
     const quint64 retiringEpoch = m_connectionEpoch;
+#ifdef Q_OS_WIN
+    // A missing WG owner cannot turn an unconfirmed stop into success.
+    // Keep the original epoch while the first completion is still pending.
+    if (m_container == DockerContainer::WireGuard && !m_vpnProtocol
+        && (m_connectionState == Vpn::Disconnecting || m_connectionState == Vpn::Error)) {
+        if (requestToken) {
+            emit migrationTeardownReceipt(m_serverId, requestToken, retiringEpoch, m_connectionEpoch, false);
+        }
+        return;
+    }
+#endif
     clearManagedRouteReconnectSession();
     m_startupRouteTeardownConfirmed = clearSavedRoutesWithReceipt();
     if (!m_startupRouteTeardownConfirmed) {
@@ -3189,28 +3294,73 @@ void VpnConnection::disconnectFromVpn()
     const auto retiringProtocol = m_vpnProtocol;
     const quint64 disconnectEpoch = m_connectionEpoch;
     const QString disconnectServerId = m_serverId;
+#ifdef Q_OS_WIN
+    // Both callbacks run on this object's thread. Terminal cleanup can pump
+    // queued events before setConnectionState publishes its new state.
+    struct CompletionContext final : QObject {
+        using QObject::QObject;
+        bool wireGuard = false;
+        bool confirmed = false;
+        bool started = false;
+        bool begin() {
+            if (started) return false;
+            started = true;
+            return true;
+        }
+    };
+    auto *completionContext = new CompletionContext(this);
+#else
     auto *completionContext = new QObject(this);
+#endif
     const auto isCurrentDisconnect = [this, disconnectEpoch, disconnectServerId,
                                       retiringIdentity = QPointer<VpnProtocol>(retiringProtocol.data())]() {
         return disconnectEpoch == m_connectionEpoch && disconnectServerId == m_serverId
                 && m_connectionState == Vpn::ConnectionState::Disconnecting
                 && (m_vpnProtocol.isNull() || m_vpnProtocol.data() == retiringIdentity.data());
     };
-    connect(retiringProtocol.data(), &VpnProtocol::connectionStateChanged, completionContext,
-            [this, completionContext, retiringProtocol, isCurrentDisconnect](Vpn::ConnectionState state) {
-                Q_UNUSED(retiringProtocol); // Retain the native callback owner until context teardown.
-                if (state != Vpn::ConnectionState::Disconnected && state != Vpn::ConnectionState::Error) return;
-                if (isCurrentDisconnect()) setConnectionState(state);
-                completionContext->deleteLater();
-            });
-    QTimer::singleShot(9000, completionContext, [this, completionContext, isCurrentDisconnect]() {
+    const auto failDisconnect = [this, completionContext, isCurrentDisconnect]() {
+#ifdef Q_OS_WIN
+        if (!completionContext->begin()) return;
+#endif
         if (isCurrentDisconnect()) {
             emit vpnProtocolError(ErrorCode::NativeTunnelCleanupUnconfirmed);
             setConnectionState(Vpn::ConnectionState::Error);
         }
         // Also release stale owners without touching any replacement session.
         completionContext->deleteLater();
-    });
+    };
+#ifdef Q_OS_WIN
+    completionContext->wireGuard = m_container == DockerContainer::WireGuard;
+    if (completionContext->wireGuard) {
+        const auto nonce = m_vpnConfiguration.value("migrationConnectionNonce").toString();
+        connect(retiringProtocol.data(), &VpnProtocol::migrationNativeCleanup, completionContext,
+                [completionContext, nonce, failDisconnect, isCurrentDisconnect](const QString &id, bool confirmed) {
+                    if (nonce.isEmpty() || id != nonce || !isCurrentDisconnect() || completionContext->started) return;
+                    if (!confirmed) {
+                        failDisconnect();
+                        return;
+                    }
+                    completionContext->confirmed = true;
+                });
+    }
+#endif
+    connect(retiringProtocol.data(), &VpnProtocol::connectionStateChanged, completionContext,
+            [this, completionContext, retiringProtocol, isCurrentDisconnect, failDisconnect](Vpn::ConnectionState state) {
+                Q_UNUSED(retiringProtocol); // Retain the native callback owner until context teardown.
+                if (state != Vpn::ConnectionState::Disconnected && state != Vpn::ConnectionState::Error) return;
+#ifdef Q_OS_WIN
+                // The controller also emits disconnected on a pipe failure.
+                if (state == Vpn::ConnectionState::Disconnected && completionContext->wireGuard
+                    && !completionContext->confirmed) {
+                    failDisconnect();
+                    return;
+                }
+                if (!completionContext->begin()) return;
+#endif
+                if (isCurrentDisconnect()) setConnectionState(state);
+                completionContext->deleteLater();
+            });
+    QTimer::singleShot(9000, completionContext, failDisconnect);
 #endif
 
 #ifdef Q_OS_ANDROID

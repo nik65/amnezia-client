@@ -12,6 +12,7 @@
 #include <QCoreApplication>
 #include <QHostAddress>
 #include <QObject>
+#include <QSet>
 #include <QStringList>
 #include <QJsonObject>
 
@@ -57,6 +58,16 @@ class WireguardUtils : public QObject {
   virtual amnezia::exclusionPolicy::Result replaceExclusionPolicy(
       const InterfaceConfig&, const InterfaceConfig&) {
     return amnezia::exclusionPolicy::Unsupported;
+  }
+
+  // Called only during teardown. Return exactly the keys safe to forget.
+  virtual QSet<IPAddress> deleteExclusionRoutesOnShutdown(
+      const QList<IPAddress>& routes) {
+    QSet<IPAddress> confirmed;
+    for (const auto& route : routes) {
+      if (deleteExclusionRoute(route)) confirmed.insert(route);
+    }
+    return confirmed;
   }
 
   virtual bool excludeLocalNetworks(const QList<IPAddress>& addresses) = 0;

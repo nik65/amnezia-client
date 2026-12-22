@@ -5,6 +5,10 @@
 #include "windowsroutemonitor.h"
 
 #include <QScopeGuard>
+#include <QThread>
+#include <QThreadPool>
+#include <vector>
+#include <utility>
 
 #include "leakdetector.h"
 #include "logger.h"
@@ -17,9 +21,10 @@ bool isSuccessfulRouteDelete(DWORD result) {
          result == ERROR_FILE_NOT_FOUND;
 }
 
-bool isRouteAbsent(const MIB_IPFORWARD_ROW2& row) {
+bool isRouteAbsent(const MIB_IPFORWARD_ROW2& row, DWORD* status = nullptr) {
   MIB_IPFORWARD_ROW2 observed = row;
   const DWORD result = GetIpForwardEntry2(&observed);
+  if (status) *status = result;
   return result == ERROR_NOT_FOUND || result == ERROR_FILE_NOT_FOUND;
 }
 
@@ -91,6 +96,112 @@ bool isOnLinkRoute(const MIB_IPFORWARD_ROW2* row) {
 // way to other routing entries.
 constexpr const ULONG EXCLUSION_ROUTE_METRIC = 0x5e72;
 
+static bool matchesExclusion(const MIB_IPFORWARD_ROW2& observed,
+                             const MIB_IPFORWARD_ROW2& expected) {
+  return observed.Protocol == expected.Protocol && observed.Metric == expected.Metric;
+}
+
+// A single missing lookup may race with publication. Repeat only a miss,
+// starting from the exact original key. Never retry a conflicting marker,
+// a denied read, a native write or the absence receipt after deletion.
+static DWORD readExclusion(const MIB_IPFORWARD_ROW2& key, MIB_IPFORWARD_ROW2& observed) {
+  observed = key;
+  const DWORD result = GetIpForwardEntry2(&observed);
+  if (result != ERROR_NOT_FOUND && result != ERROR_FILE_NOT_FOUND) return result;
+  observed = key;
+  return GetIpForwardEntry2(&observed);
+}
+
+bool WindowsRouteMonitor::createExclusion(MIB_IPFORWARD_ROW2* data) {
+  const DWORD result = CreateIpForwardEntry2(data);
+  const bool collision = result == ERROR_OBJECT_ALREADY_EXISTS;
+  if (result != NO_ERROR && !collision) {
+    if (!m_batchTable || !m_batchFailed)
+      logger.error() << "Exclusion create rejected phase" << 1 << "status" << result;
+    return false;
+  }
+  MIB_IPFORWARD_ROW2 observed = *data;
+  const DWORD status = collision ? GetIpForwardEntry2(&observed) : readExclusion(*data, observed);
+  if (status == NO_ERROR && matchesExclusion(observed, *data)) return true;
+  if (collision) data->InterfaceLuid.Value = 0;  // Never claim a foreign row.
+  if (!m_batchTable || !m_batchFailed) {
+    const int phase = status == NO_ERROR ? 4 : (collision ? 2 : 3);
+    logger.error() << "Exclusion create rejected phase" << phase << "status" << status;
+  }
+  return false;
+}
+
+enum class DeleteStage { Confirmed, PreRead, Ownership, Delete, PostRead, Returned, Snapshot };
+
+// Absence must cover both on-link spellings. A family change between
+// AF_UNSPEC and an all-zero gateway is not proof that a key disappeared.
+static bool sameExclusionKey(const MIB_IPFORWARD_ROW2& row, const MIB_IPFORWARD_ROW2& key) {
+  const auto& a = row.DestinationPrefix;
+  const auto& b = key.DestinationPrefix;
+  if (row.InterfaceLuid.Value != key.InterfaceLuid.Value ||
+      a.Prefix.si_family != b.Prefix.si_family || a.PrefixLength != b.PrefixLength)
+    return false;
+  const auto& x = row.NextHop;
+  const auto& y = key.NextHop;
+  if (a.Prefix.si_family == AF_INET) {
+    if (ipv4PrefixAddress(a) != ipv4PrefixAddress(b)) return false;
+    const auto gateway = [](const SOCKADDR_INET& hop) {
+      return hop.si_family == AF_UNSPEC ? ULONG(0) : hop.Ipv4.sin_addr.s_addr;
+    };
+    return gateway(x) == gateway(y);
+  }
+  if (memcmp(&a.Prefix.Ipv6.sin6_addr, &b.Prefix.Ipv6.sin6_addr, sizeof(IN6_ADDR))) return false;
+  if (x.si_family == AF_UNSPEC) return y.si_family == AF_UNSPEC || isZeroIpv6Address(y.Ipv6.sin6_addr);
+  if (y.si_family == AF_UNSPEC) return isZeroIpv6Address(x.Ipv6.sin6_addr);
+  return !memcmp(&x.Ipv6.sin6_addr, &y.Ipv6.sin6_addr, sizeof(IN6_ADDR));
+}
+
+// Two point misses do not prove absence when the same lookup is stale.
+// A snapshot may veto cleanup, never authorize a delete.
+static DWORD checkMissingExclusion(const MIB_IPFORWARD_ROW2& key, DWORD missing) {
+  PMIB_IPFORWARD_TABLE2 table = nullptr;
+  const DWORD status = GetIpForwardTable2(AF_UNSPEC, &table);
+  if (status != NO_ERROR || !table)
+    return isSuccessfulRouteDelete(status) ? ERROR_INVALID_DATA : status;
+  auto release = qScopeGuard([&] { FreeMibTable(table); });
+  for (ULONG i = 0; i < table->NumEntries; ++i)
+    if (sameExclusionKey(table->Table[i], key)) return ERROR_RETRY;
+  return missing;
+}
+
+static DWORD deleteExclusion(const MIB_IPFORWARD_ROW2* data, DeleteStage* stage = nullptr) {
+  if (!data->InterfaceLuid.Value) return NO_ERROR;
+  MIB_IPFORWARD_ROW2 observed;
+  const DWORD result = readExclusion(*data, observed);
+  if (result != NO_ERROR) {
+    if (stage) *stage = DeleteStage::PreRead;
+    else if (isSuccessfulRouteDelete(result)) return checkMissingExclusion(*data, result);
+    return result;
+  }
+  if (!matchesExclusion(observed, *data)) {
+    if (stage) *stage = DeleteStage::Ownership;
+    return ERROR_INVALID_DATA;
+  }
+  if (stage) *stage = DeleteStage::Delete;
+  return DeleteIpForwardEntry2(data);
+}
+
+// Both route selection and capture ignore the tunnel and our exclusion rows.
+// Compact only these private IP Helper snapshots, preserving tie-break order.
+// Otherwise final validation scans every owned bypass for every other bypass.
+static void keepPhysicalRows(PMIB_IPFORWARD_TABLE2 table, quint64 tunnelLuid) {
+  ULONG count = 0;
+  for (ULONG i = 0; i < table->NumEntries; ++i) {
+    const auto& row = table->Table[i];
+    if (row.InterfaceLuid.Value == tunnelLuid ||
+        (row.Protocol == MIB_IPPROTO_NETMGMT && row.Metric == EXCLUSION_ROUTE_METRIC))
+      continue;
+    if (count != i) table->Table[count] = row;
+    ++count;
+  }
+  table->NumEntries = count;
+}
+
 // Called by the kernel on route changes - perform some basic filtering and
 // invoke the routeChanged slot to do the real work.
 static void routeChangeCallback(PVOID context, PMIB_IPFORWARD_ROW2 row,
@@ -102,6 +213,9 @@ static void routeChangeCallback(PVOID context, PMIB_IPFORWARD_ROW2 row,
     // Ignore route changes that we created.
     if ((row->Protocol == MIB_IPPROTO_NETMGMT) &&
         (row->Metric == EXCLUSION_ROUTE_METRIC)) {
+      // Still suppress our own notifications for normal route reconciliation.
+      // A tagged deletion during a snapshot must not go unnoticed, however.
+      monitor->noteExclusionChange();
       return;
     }
     if (monitor->getLuid() == row->InterfaceLuid.Value) {
@@ -141,12 +255,15 @@ WindowsRouteMonitor::WindowsRouteMonitor(quint64 luid, QObject* parent)
   connect(&m_routeChangeTimer, &QTimer::timeout,
           this, &WindowsRouteMonitor::processRouteChanges);
 
-  NotifyRouteChange2(AF_UNSPEC, routeChangeCallback, this, FALSE, &m_routeHandle);
+  if (NotifyRouteChange2(AF_UNSPEC, routeChangeCallback, this, FALSE, &m_routeHandle) != NO_ERROR)
+    m_routeHandle = INVALID_HANDLE_VALUE;
 }
 
 WindowsRouteMonitor::~WindowsRouteMonitor() {
   MZ_COUNT_DTOR(WindowsRouteMonitor);
-  CancelMibChangeNotify2(m_routeHandle);
+  if (m_routeHandle && m_routeHandle != INVALID_HANDLE_VALUE)
+    CancelMibChangeNotify2(m_routeHandle);
+  if (m_batchTable) FreeMibTable(m_batchTable);
 
   flushRouteTable(m_exclusionRoutes);
   flushRouteTable(m_clonedRoutes);
@@ -199,7 +316,7 @@ bool WindowsRouteMonitor::updateInterfaceMetrics(int family) {
 }
 
 bool WindowsRouteMonitor::updateExclusionRoute(MIB_IPFORWARD_ROW2* data,
-                                               void* ptable) {
+                                               void* ptable, bool verifyOnly, bool ipv4Verified) {
   PMIB_IPFORWARD_TABLE2 table = reinterpret_cast<PMIB_IPFORWARD_TABLE2>(ptable);
   SOCKADDR_INET nexthop = {};
   quint64 bestLuid = 0;
@@ -269,22 +386,35 @@ bool WindowsRouteMonitor::updateExclusionRoute(MIB_IPFORWARD_ROW2* data,
     return false;
   }
 
+  // A changed gateway requires a fresh transaction. Never silently migrate
+  // an unchanged route during validation: it is outside the caller's undo set.
+  if (verifyOnly) {
+    if (data->InterfaceLuid.Value != bestLuid ||
+        memcmp(&nexthop, &data->NextHop, sizeof(SOCKADDR_INET)) != 0) return false;
+    if (!bestLuid) return true;  // Exact physical match in this fresh snapshot.
+    if (ipv4Verified && data->DestinationPrefix.Prefix.si_family == AF_INET) return true;
+    MIB_IPFORWARD_ROW2 observed = *data;
+    return GetIpForwardEntry2(&observed) == NO_ERROR && matchesExclusion(observed, *data);
+  }
+
   // A matching cached row is not an OS receipt. Recheck it after failed writes
   // and after external route changes before acknowledging this bypass.
   if (data->InterfaceLuid.Value == bestLuid &&
       memcmp(&nexthop, &data->NextHop, sizeof(SOCKADDR_INET)) == 0) {
     if (bestLuid == 0) return true; // an existing physical route is authoritative
     MIB_IPFORWARD_ROW2 observed = *data;
-    if (GetIpForwardEntry2(&observed) == NO_ERROR) return true;
-    const DWORD restored = CreateIpForwardEntry2(data);
-    observed = *data;
-    return (restored == NO_ERROR || restored == ERROR_OBJECT_ALREADY_EXISTS) &&
-           GetIpForwardEntry2(&observed) == NO_ERROR;
+    const DWORD result = GetIpForwardEntry2(&observed);
+    if (result == NO_ERROR) return matchesExclusion(observed, *data);
+    if (result != ERROR_NOT_FOUND && result != ERROR_FILE_NOT_FOUND) return false;
+    // This key was already tracked. A failed collision probe must not erase
+    // its cleanup descriptor. Any later delete will verify ownership anew.
+    auto candidate = *data;
+    return createExclusion(&candidate);
   }
 
   // Delete the previous routing table entry, if any.
   if (data->InterfaceLuid.Value != 0) {
-    DWORD result = DeleteIpForwardEntry2(data);
+    DWORD result = deleteExclusion(data);
     if (!isSuccessfulRouteDelete(result)) {
       logger.error() << "Failed to delete route:" << result;
       return false;
@@ -298,16 +428,7 @@ bool WindowsRouteMonitor::updateExclusionRoute(MIB_IPFORWARD_ROW2* data,
   // Update the routing table entry.
   data->InterfaceLuid.Value = bestLuid;
   memcpy(&data->NextHop, &nexthop, sizeof(SOCKADDR_INET));
-  if (data->InterfaceLuid.Value != 0) {
-    DWORD result = CreateIpForwardEntry2(data);
-    if (result != NO_ERROR) {
-      logger.error() << "Failed to update route:" << result;
-    }
-    MIB_IPFORWARD_ROW2 observed = *data;
-    return (result == NO_ERROR || result == ERROR_OBJECT_ALREADY_EXISTS) &&
-           GetIpForwardEntry2(&observed) == NO_ERROR;
-  }
-  return true;
+  return !data->InterfaceLuid.Value || createExclusion(data);
 }
 
 // static
@@ -347,7 +468,7 @@ bool WindowsRouteMonitor::isRouteExcluded(const IP_ADDRESS_PREFIX* dest) const {
   auto i = m_exclusionRoutes.constBegin();
   while (i != m_exclusionRoutes.constEnd()) {
     const MIB_IPFORWARD_ROW2* row = i.value();
-    if (routeContainsDest(&row->DestinationPrefix, dest)) {
+    if (!m_retiring.contains(i.key()) && routeContainsDest(&row->DestinationPrefix, dest)) {
       return true;
     }
     i++;
@@ -509,8 +630,144 @@ bool WindowsRouteMonitor::updateCapturedRoutes(int family, void* ptable) {
   return updated;
 }
 
+bool WindowsRouteMonitor::beginExclusionBatch() {
+  if (QThread::currentThread() != thread() || m_batchTable) return false;
+  PMIB_IPFORWARD_TABLE2 table = nullptr;
+  if (GetIpForwardTable2(AF_UNSPEC, &table) != NO_ERROR) return false;
+  if (!updateInterfaceMetrics(AF_UNSPEC)) {
+    FreeMibTable(table);
+    return false;
+  }
+  keepPhysicalRows(table, m_luid);
+  m_batchTable = table;
+  m_batchFailed = false;
+  return true;
+}
+
+// Index only the IPv4 prefixes actually owned by this monitor. No-LUID
+// entries represent exact physical routes, verified by the normal path.
+// A second row for an owned prefix is ambiguous, even on another interface.
+bool WindowsRouteMonitor::verifyIpv4Snapshot(const MIB_IPFORWARD_TABLE2* table) const {
+  const auto key = [](const IP_ADDRESS_PREFIX& p) {
+    return (quint64(ipv4PrefixAddress(p)) << 8) | p.PrefixLength;
+  };
+  QHash<quint64, const MIB_IPFORWARD_ROW2*> wanted;
+  wanted.reserve(m_exclusionRoutes.size());
+  for (const auto* row : m_exclusionRoutes) {
+    if (!row->InterfaceLuid.Value || row->DestinationPrefix.Prefix.si_family != AF_INET) continue;
+    const auto k = key(row->DestinationPrefix);
+    if (wanted.contains(k)) return false;
+    wanted.insert(k, row);
+  }
+  // A previously deleted key may have returned after its absence receipt.
+  QHash<quint64, const MIB_IPFORWARD_ROW2*> removed;
+  for (const auto& row : m_batchDeleted) {
+    if (row.DestinationPrefix.Prefix.si_family == AF_INET)
+      removed.insert(key(row.DestinationPrefix), &row);
+  }
+  auto remaining = wanted.size();
+  for (ULONG i = 0; i < table->NumEntries; ++i) {
+    const auto& row = table->Table[i];
+    if (row.DestinationPrefix.Prefix.si_family != AF_INET) continue;
+    const auto k = key(row.DestinationPrefix);
+    const auto* deleted = removed.value(k, nullptr);
+    if (deleted && sameExclusionKey(row, *deleted)) return false;
+    auto it = wanted.find(k);
+    if (it == wanted.end()) continue;
+    const auto* expected = it.value();
+    if (!expected || row.InterfaceLuid.Value != expected->InterfaceLuid.Value ||
+        row.NextHop.si_family != expected->NextHop.si_family ||
+        row.NextHop.Ipv4.sin_addr.s_addr != expected->NextHop.Ipv4.sin_addr.s_addr ||
+        !matchesExclusion(row, *expected)) return false;
+    it.value() = nullptr;
+    --remaining;
+  }
+  return remaining == 0;
+}
+
+bool WindowsRouteMonitor::confirmIpv4Exclusions() const {
+  // This later receipt covers the interval spent on path and capture checks.
+  // A delayed notification from one of our writes need not mean a mismatch.
+  // Retry the read once, then use the original per-key receipts on contention.
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    const auto revision = m_exclusionChanges.load(std::memory_order_acquire);
+    PMIB_IPFORWARD_TABLE2 last = nullptr;
+    if (GetIpForwardTable2(AF_INET, &last) != NO_ERROR) break;
+    auto release = qScopeGuard([&] { FreeMibTable(last); });
+    if (!verifyIpv4Snapshot(last)) return false;
+    if (revision == m_exclusionChanges.load(std::memory_order_acquire)) return true;
+  }
+  for (const auto* data : m_exclusionRoutes) {
+    if (!data->InterfaceLuid.Value || data->DestinationPrefix.Prefix.si_family != AF_INET) continue;
+    MIB_IPFORWARD_ROW2 observed = *data;
+    if (GetIpForwardEntry2(&observed) != NO_ERROR || !matchesExclusion(observed, *data)) return false;
+  }
+  for (const auto& row : m_batchDeleted) {
+    if (row.DestinationPrefix.Prefix.si_family == AF_INET && !isRouteAbsent(row)) return false;
+  }
+  return true;
+}
+
+bool WindowsRouteMonitor::finishExclusionBatch() {
+  if (QThread::currentThread() != thread() || !m_batchTable) return false;
+  FreeMibTable(m_batchTable);
+  m_batchTable = nullptr;
+  // A point deletion is provisional until the whole phase is confirmed.
+  // On failure retain each exact key for explicit rollback or cleanup only.
+  auto reject = [&](int phase, DWORD status = NO_ERROR) {
+    for (auto it = m_batchDeleted.cbegin(); it != m_batchDeleted.cend(); ++it) {
+      m_exclusionRoutes.insert(it.key(), new MIB_IPFORWARD_ROW2(it.value()));
+      m_retiring.insert(it.key());
+    }
+    logger.error() << "Exclusion finish rejected phase" << phase << "status" << status;
+    return false;
+  };
+  auto cleanup = qScopeGuard([&] { m_batchDeleted.clear(); });
+  // One bounded record per phase instead of synchronously flushing thousands
+  // of addresses to the log while the requesting client waits for its ACK.
+  logger.debug() << "Checking exclusion batch, tracked" << int(m_exclusionRoutes.size())
+                 << "removed" << int(m_batchDeleted.size()) << "write failure" << int(m_batchFailed);
+  if (m_batchFailed) return reject(1);
+  if (!m_retiring.isEmpty()) return reject(10);
+
+  // Read both families again, including unchanged bypasses and the endpoint.
+  // Leave notifications queued: a later event still needs normal reconciliation.
+  const auto pending = m_pendingRouteChanges.load(std::memory_order_acquire);
+  PMIB_IPFORWARD_TABLE2 fresh = nullptr;
+  const DWORD status = GetIpForwardTable2(AF_UNSPEC, &fresh);
+  if (status != NO_ERROR) return reject(2, status);
+  auto release = qScopeGuard([&] { FreeMibTable(fresh); });
+  if (!updateInterfaceMetrics(AF_UNSPEC)) return reject(3);
+  const bool bulkIpv4 = m_exclusionRoutes.size() > 256 &&
+                        m_routeHandle && m_routeHandle != INVALID_HANDLE_VALUE;
+  // Every deletion must also be absent from the unfiltered owner snapshot.
+  // This includes short lists and monitors without notification registration.
+  if (!m_batchDeleted.isEmpty()) {
+    for (ULONG i = 0; i < fresh->NumEntries; ++i) {
+      const auto& row = fresh->Table[i];
+      const auto& dest = row.DestinationPrefix;
+      if (dest.Prefix.si_family != AF_INET && dest.Prefix.si_family != AF_INET6) continue;
+      const auto it = m_batchDeleted.constFind(IPAddress(prefixToAddress(&dest), dest.PrefixLength));
+      if (it != m_batchDeleted.cend() && sameExclusionKey(row, it.value())) return reject(4);
+    }
+  }
+  if (bulkIpv4 && !verifyIpv4Snapshot(fresh)) return reject(4);
+  keepPhysicalRows(fresh, m_luid);
+  for (auto* data : std::as_const(m_exclusionRoutes)) {
+    if (!updateExclusionRoute(data, fresh, true, bulkIpv4)) return reject(5);
+  }
+  for (const auto& row : std::as_const(m_batchDeleted)) {
+    DWORD receipt;
+    if (!isRouteAbsent(row, &receipt)) return reject(6, receipt);
+  }
+  if (!updateCapturedRoutes(AF_UNSPEC, fresh)) return reject(7);
+  if (bulkIpv4 && !confirmIpv4Exclusions()) return reject(8);
+  if (pending != m_pendingRouteChanges.load(std::memory_order_acquire)) return reject(9);
+  return true;
+}
+
 bool WindowsRouteMonitor::addExclusionRoute(const IPAddress& prefix) {
-  logger.debug() << "Adding exclusion route for" << prefix.toString();
+  if (!m_batchTable) logger.debug() << "Adding exclusion route for" << prefix.toString();
 
   // Silently ignore non-routeable addresses.
   QHostAddress addr = prefix.address();
@@ -520,14 +777,29 @@ bool WindowsRouteMonitor::addExclusionRoute(const IPAddress& prefix) {
     return true;
   }
 
+  // The caller stops forward writes on failure, but an undo must still try
+  // every remaining row. Keep the phase failure sticky across later successes.
+  // A phase has one direction. Do not overwrite an unsettled delete.
+  if (m_batchDeleted.contains(prefix)) {
+    m_batchFailed = true;
+    return false;
+  }
   if (m_exclusionRoutes.contains(prefix)) {
+    if (m_batchTable) {
+      const bool ok = updateExclusionRoute(m_exclusionRoutes.value(prefix), m_batchTable);
+      if (!ok) m_batchFailed = true;
+      else m_retiring.remove(prefix);
+      return ok;
+    }
     PMIB_IPFORWARD_TABLE2 table;
     const int family = prefix.type() == QAbstractSocket::IPv6Protocol ? AF_INET6 : AF_INET;
     if (GetIpForwardTable2(family, &table) != NO_ERROR) return false;
     if (!updateInterfaceMetrics(family)) { FreeMibTable(table); return false; }
+    const bool retiring = m_retiring.remove(prefix);
     const bool captured = updateCapturedRoutes(family, table);
     const bool routed = updateExclusionRoute(m_exclusionRoutes.value(prefix), table);
     FreeMibTable(table);
+    if (retiring && !(captured && routed)) m_retiring.insert(prefix);
     return captured && routed;
   }
 
@@ -560,6 +832,13 @@ bool WindowsRouteMonitor::addExclusionRoute(const IPAddress& prefix) {
   data->Immortal = false;
   data->Age = 0;
 
+  if (m_batchTable) {
+    m_exclusionRoutes[prefix] = data;
+    const bool ok = updateExclusionRoute(data, m_batchTable);
+    if (!ok) m_batchFailed = true;
+    return ok;
+  }
+
   PMIB_IPFORWARD_TABLE2 table;
   int family;
   if (prefix.address().protocol() == QAbstractSocket::IPv6Protocol) {
@@ -588,8 +867,7 @@ bool WindowsRouteMonitor::addExclusionRoute(const IPAddress& prefix) {
 }
 
 bool WindowsRouteMonitor::deleteExclusionRoute(const IPAddress& prefix) {
-  logger.debug() << "Deleting exclusion route for"
-                 << prefix.address().toString();
+  if (!m_batchTable) logger.debug() << "Deleting exclusion route for" << prefix.address().toString();
 
   if (prefix.address().protocol() == QAbstractSocket::UnknownNetworkLayerProtocol) {
     return true;
@@ -597,14 +875,18 @@ bool WindowsRouteMonitor::deleteExclusionRoute(const IPAddress& prefix) {
 
   MIB_IPFORWARD_ROW2* data = m_exclusionRoutes.value(prefix);
   if (data == nullptr) {
+    if (m_batchTable) return true;
     return updateCapturedRoutes(prefix.type() == QAbstractSocket::IPv6Protocol ? AF_INET6 : AF_INET);
   }
 
-  DWORD result = data->InterfaceLuid.Value == 0 ? NO_ERROR : DeleteIpForwardEntry2(data);
+  m_retiring.insert(prefix);
+  DeleteStage stage = DeleteStage::PreRead;
+  const DWORD result = deleteExclusion(data, &stage);
   if (!isSuccessfulRouteDelete(result)) {
     logger.error() << "Failed to delete route to"
                    << prefix.toString()
                    << "result:" << result;
+    if (m_batchTable) m_batchFailed = true;
     return false;
   }
   // A successful delete return is not an absence receipt. Keep ownership when
@@ -613,9 +895,20 @@ bool WindowsRouteMonitor::deleteExclusionRoute(const IPAddress& prefix) {
   if (data->InterfaceLuid.Value != 0 && !isRouteAbsent(*data)) {
     logger.error() << "Route delete was not confirmed for"
                    << prefix.toString();
+    if (m_batchTable) m_batchFailed = true;
     return false;
   }
+  // A standalone caller has no subsequent phase receipt.
+  if (!m_batchTable && data->InterfaceLuid.Value &&
+      checkMissingExclusion(*data, NO_ERROR) != NO_ERROR) return false;
+  m_retiring.remove(prefix);
   m_exclusionRoutes.remove(prefix);
+
+  if (m_batchTable) {
+    if (data->InterfaceLuid.Value) m_batchDeleted.insert(prefix, *data);
+    delete data;
+    return true;
+  }
 
   // Captured routes might have changed.
   const bool captured = updateCapturedRoutes(data->DestinationPrefix.Prefix.si_family);
@@ -624,14 +917,162 @@ bool WindowsRouteMonitor::deleteExclusionRoute(const IPAddress& prefix) {
   return captured;
 }
 
+QSet<IPAddress> WindowsRouteMonitor::deleteExclusionRoutesOnShutdown(
+    const QList<IPAddress>& routes) {
+  if (QThread::currentThread() != thread() || m_batchTable) return {};
+  if (m_defaultRouteCapture || !m_clonedRoutes.isEmpty()) {
+    QSet<IPAddress> confirmed;
+    for (const auto& route : routes) {
+      if (deleteExclusionRoute(route)) confirmed.insert(route);
+    }
+    return confirmed;
+  }
+
+  // Only validated IPv4 hosts may enter workers. Process other installed
+  // keys on the owner before the same final snapshot, not after it.
+  QList<IPAddress> keys, serial, uninstalled;
+  QSet<IPAddress> seen;
+  ADDRESS_FAMILY family = AF_INET;
+  for (const auto& prefix : routes) {
+    if (seen.contains(prefix)) return {};
+    seen.insert(prefix);
+    const auto* row = m_exclusionRoutes.value(prefix);
+    if (!row || !row->InterfaceLuid.Value) {
+      uninstalled.append(prefix);
+      continue;
+    }
+    const auto& dest = row->DestinationPrefix;
+    if ((dest.Prefix.si_family != AF_INET && dest.Prefix.si_family != AF_INET6) ||
+        dest.PrefixLength != prefix.prefixLength() ||
+        prefixToAddress(&dest) != prefix.address() ||
+        row->Protocol != MIB_IPPROTO_NETMGMT || row->Metric != EXCLUSION_ROUTE_METRIC) return {};
+    if (dest.Prefix.si_family == AF_INET6) family = AF_UNSPEC;
+    if (dest.Prefix.si_family != AF_INET || dest.PrefixLength != 32 ||
+        (row->NextHop.si_family == AF_UNSPEC && row->NextHop.Ipv4.sin_addr.s_addr == 0)) {
+      serial.append(prefix);
+      continue;
+    }
+    if (row->NextHop.si_family != AF_INET) return {};
+    keys.append(prefix);
+  }
+  const auto hostCount = keys.size();
+  keys.append(serial);
+  std::vector<MIB_IPFORWARD_ROW2> copies;
+  copies.reserve(keys.size());
+  QHash<IPAddress, qsizetype> index;
+  for (const auto& prefix : std::as_const(keys)) {
+    index.insert(prefix, copies.size());
+    copies.push_back(*m_exclusionRoutes.value(prefix));
+  }
+
+  // The caller participates. No QObject or shared Qt container on workers.
+  struct Receipt {
+    DeleteStage stage = DeleteStage::PreRead;
+    DWORD status = NO_ERROR;
+    void confirm(const MIB_IPFORWARD_ROW2& row) {
+      if (isRouteAbsent(row, &status)) stage = DeleteStage::Confirmed;
+      else stage = status == NO_ERROR ? DeleteStage::Returned : DeleteStage::PostRead;
+    }
+  };
+  std::vector<Receipt> receipts(copies.size());
+  const MIB_IPFORWARD_ROW2* rows = copies.data();
+  auto* results = receipts.data();
+  const auto remove = [rows, results](size_t i) {
+    auto& result = results[i];
+    result.status = deleteExclusion(rows + i, &result.stage);
+    if (isSuccessfulRouteDelete(result.status)) result.confirm(rows[i]);
+  };
+  size_t processed = 0;
+  if (hostCount > 256 && m_routeHandle && m_routeHandle != INVALID_HANDLE_VALUE) {
+    std::atomic_size_t next{0};
+    const auto drain = [remove, count = size_t(hostCount), &next] {
+      for (;;) {
+        const auto i = next.fetch_add(1, std::memory_order_relaxed);
+        if (i >= count) break;
+        remove(i);
+      }
+    };
+    QThreadPool pool;
+    pool.setMaxThreadCount(3);
+    for (int i = 0; i < 3; ++i) pool.tryStart(drain);
+    drain();
+    if (!pool.waitForDone()) {
+      for (const auto& prefix : std::as_const(keys)) m_retiring.insert(prefix);
+      return {};
+    }
+    processed = size_t(hostCount);
+  }
+  for (; processed < copies.size(); ++processed) remove(processed);
+
+  // Neither a native delete nor repeated point misses alone are sufficient.
+  if (!copies.empty()) {
+    PMIB_IPFORWARD_TABLE2 table = nullptr;
+    DWORD status = GetIpForwardTable2(family, &table);
+    if (family == AF_INET && status == ERROR_NOT_SUPPORTED) {
+      for (size_t i = 0; i < copies.size(); ++i)
+        if (results[i].stage == DeleteStage::Confirmed) results[i].confirm(rows[i]);
+      status = GetIpForwardTable2(AF_UNSPEC, &table);
+    }
+    if (status == NO_ERROR && table) {
+      for (ULONG i = 0; i < table->NumEntries; ++i) {
+        const auto& row = table->Table[i];
+        const auto& dest = row.DestinationPrefix;
+        if (dest.Prefix.si_family != AF_INET && dest.Prefix.si_family != AF_INET6) continue;
+        const auto it = index.constFind(IPAddress(prefixToAddress(&dest), dest.PrefixLength));
+        if (it == index.cend()) continue;
+        auto& result = results[it.value()];
+        if (result.stage == DeleteStage::Confirmed && sameExclusionKey(row, rows[it.value()]))
+          result = {DeleteStage::Snapshot, NO_ERROR};
+      }
+      FreeMibTable(table);
+    } else {
+      for (auto& result : receipts)
+        if (result.stage == DeleteStage::Confirmed) result = {DeleteStage::Snapshot, status};
+    }
+  }
+
+  QSet<IPAddress> confirmed;
+  confirmed.reserve(routes.size());
+  QHash<DeleteStage, int> failures;
+  DWORD firstStatus = NO_ERROR;
+  for (qsizetype i = 0; i < keys.size(); ++i) {
+    const auto& result = results[i];
+    if (result.stage != DeleteStage::Confirmed) {
+      if (failures.isEmpty()) firstStatus = result.status;
+      ++failures[result.stage];
+      m_retiring.insert(keys.at(i));
+      continue;
+    }
+    m_retiring.remove(keys.at(i));
+    delete m_exclusionRoutes.take(keys.at(i));
+    confirmed.insert(keys.at(i));
+  }
+  for (const auto& prefix : std::as_const(uninstalled)) {
+    if (deleteExclusionRoute(prefix)) confirmed.insert(prefix);
+  }
+  if (!failures.isEmpty()) {
+    logger.error() << "Shutdown exclusion failures preRead" << failures.value(DeleteStage::PreRead)
+                   << "ownership" << failures.value(DeleteStage::Ownership)
+                   << "delete" << failures.value(DeleteStage::Delete)
+                   << "postRead" << failures.value(DeleteStage::PostRead)
+                   << "returned" << failures.value(DeleteStage::Returned)
+                   << "snapshot" << failures.value(DeleteStage::Snapshot)
+                   << "status" << firstStatus;
+  }
+  logger.debug() << "Shutdown exclusions requested" << routes.size()
+                 << "confirmed" << confirmed.size();
+  return confirmed;
+}
+
 bool WindowsRouteMonitor::flushRouteTable(
     QHash<IPAddress, MIB_IPFORWARD_ROW2*>& table) {
   bool cleaned = true;
   for (auto i = table.begin(); i != table.end();) {
     MIB_IPFORWARD_ROW2* data = i.value();
-    const DWORD result = data->InterfaceLuid.Value == 0
-                             ? NO_ERROR
-                             : DeleteIpForwardEntry2(data);
+    if (&table == &m_exclusionRoutes) m_retiring.insert(i.key());
+    const DWORD result = &table == &m_exclusionRoutes
+                             ? deleteExclusion(data)
+                             : (data->InterfaceLuid.Value ? DeleteIpForwardEntry2(data) : NO_ERROR);
     if (!isSuccessfulRouteDelete(result) ||
         (data->InterfaceLuid.Value != 0 && !isRouteAbsent(*data))) {
       logger.error() << "Failed to delete route to"
@@ -642,6 +1083,7 @@ bool WindowsRouteMonitor::flushRouteTable(
       continue;
     }
     delete data;
+    if (&table == &m_exclusionRoutes) m_retiring.remove(i.key());
     i = table.erase(i);
   }
   return cleaned;
@@ -673,6 +1115,14 @@ void WindowsRouteMonitor::notifyRouteChanged() {
 }
 
 void WindowsRouteMonitor::processRouteChanges() {
+  if (m_batchTable) {
+    m_routeChangeTimer.start();
+    return;
+  }
+  // Only consume events covered by the next snapshot. A change racing
+  // with the read must still schedule another reconciliation below.
+  const int routeChangeCount =
+      m_pendingRouteChanges.exchange(0, std::memory_order_acq_rel);
   PMIB_IPFORWARD_TABLE2 table;
   DWORD result = GetIpForwardTable2(AF_UNSPEC, &table);
   if (result != NO_ERROR) {
@@ -683,16 +1133,16 @@ void WindowsRouteMonitor::processRouteChanges() {
     return;
   }
 
-  const int routeChangeCount =
-      m_pendingRouteChanges.exchange(0, std::memory_order_acq_rel);
   logger.debug() << "Routes changed, processing" << routeChangeCount
                  << "coalesced notifications";
 
   bool updated = updateInterfaceMetrics(AF_UNSPEC);
   if (updated) {
+    keepPhysicalRows(table, m_luid);
     updated = updateCapturedRoutes(AF_UNSPEC, table) && updated;
-    for (MIB_IPFORWARD_ROW2* data : m_exclusionRoutes) {
-      updated = updateExclusionRoute(data, table) && updated;
+    for (auto i = m_exclusionRoutes.cbegin(); i != m_exclusionRoutes.cend(); ++i) {
+      if (m_retiring.contains(i.key())) continue;
+      updated = updateExclusionRoute(i.value(), table) && updated;
     }
   }
 

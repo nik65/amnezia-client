@@ -68,10 +68,37 @@ class WindowsErrorAndRouteContracts(unittest.TestCase):
         source = read_source("client/platforms/windows/daemon/windowsroutemonitor.cpp")
         return compact(function_body(source, signature))
 
+    def test_only_confirmed_exclusions_reach_native_delete(self) -> None:
+        ownership = self.route_monitor_body("static bool matchesExclusion(")
+        self.assertEqual(ownership, "{returnobserved.Protocol==expected.Protocol"
+                                    "&&observed.Metric==expected.Metric;}")
+        read = self.route_monitor_body("static DWORD readExclusion(")
+        self.assertEqual(read, "{observed=key;constDWORDresult=GetIpForwardEntry2(&observed);"
+                               "if(result!=ERROR_NOT_FOUND&&result!=ERROR_FILE_NOT_FOUND)returnresult;"
+                               "observed=key;returnGetIpForwardEntry2(&observed);}")
+        delete = self.route_monitor_body("static DWORD deleteExclusion(")
+        self.assertEqual(delete, "{if(!data->InterfaceLuid.Value)returnNO_ERROR;"
+                                 "MIB_IPFORWARD_ROW2observed;"
+                                 "constDWORDresult=readExclusion(*data,observed);"
+                                 "if(result!=NO_ERROR){if(stage)*stage=DeleteStage::PreRead;"
+                                 "elseif(isSuccessfulRouteDelete(result))returncheckMissingExclusion(*data,result);"
+                                 "returnresult;}"
+                                 "if(!matchesExclusion(observed,*data)){if(stage)*stage=DeleteStage::Ownership;"
+                                 "returnERROR_INVALID_DATA;}"
+                                 "if(stage)*stage=DeleteStage::Delete;returnDeleteIpForwardEntry2(data);}")
+        missing = self.route_monitor_body("static DWORD checkMissingExclusion(")
+        self.assertIn("if(status!=NO_ERROR||!table)returnisSuccessfulRouteDelete(status)?ERROR_INVALID_DATA:status;", missing)
+        self.assertIn("if(sameExclusionKey(table->Table[i],key))returnERROR_RETRY;", missing)
+        self.assertNotIn("DeleteIpForwardEntry2(", missing)
+        absent = self.route_monitor_body("bool isRouteAbsent(")
+        self.assertIn("constDWORDresult=GetIpForwardEntry2(&observed);", absent)
+        self.assertTrue(absent.endswith("returnresult==ERROR_NOT_FOUND||result==ERROR_FILE_NOT_FOUND;}"))
+
     def test_route_replacement_requires_delete_success_and_absence(self) -> None:
         body = self.route_monitor_body("bool WindowsRouteMonitor::updateExclusionRoute(")
         deletion = function_body(body, "if(data->InterfaceLuid.Value!=0)")
-        self.assertIn("DeleteIpForwardEntry2(data)", deletion)
+        self.assertIn("DWORDresult=deleteExclusion(data);", deletion)
+        self.assertNotIn("DeleteIpForwardEntry2(data)", deletion)
         for guard in ("if(!isSuccessfulRouteDelete(result))", "if(!isRouteAbsent(*data))"):
             self.assertIn("returnfalse;", function_body(deletion, guard))
         self.assertLess(body.index(deletion), body.index("data->InterfaceLuid.Value=bestLuid;"))
@@ -93,10 +120,22 @@ class WindowsErrorAndRouteContracts(unittest.TestCase):
 
     def test_exclusion_cleanup_preserves_ownership_until_confirmed(self) -> None:
         body = self.route_monitor_body("bool WindowsRouteMonitor::deleteExclusionRoute(")
-        self.assertIn("data->InterfaceLuid.Value==0?NO_ERROR:DeleteIpForwardEntry2(data)", body)
+        self.assertIn("constDWORDresult=deleteExclusion(data,&stage);", body)
+        self.assertNotIn("DeleteIpForwardEntry2(data)", body)
+        self.assertIn("if(data->InterfaceLuid.Value)m_batchDeleted.insert(prefix,*data);", body)
+        self.assertLess(body.index("m_retiring.insert(prefix);"), body.index("deleteExclusion(data,&stage);"))
+        finish = self.route_monitor_body("bool WindowsRouteMonitor::finishExclusionBatch(")
+        self.assertIn("checkMissingExclusion(*data,NO_ERROR)!=NO_ERROR)returnfalse;", body)
+        self.assertLess(finish.index("m_batchDeleted.constFind("), finish.index("keepPhysicalRows(fresh,m_luid);"))
+        reject = function_body(finish, "autoreject=")
+        self.assertIn("m_exclusionRoutes.insert(it.key(),newMIB_IPFORWARD_ROW2(it.value()));", reject)
+        self.assertIn("m_retiring.insert(it.key());", reject)
+        change = self.route_monitor_body("void WindowsRouteMonitor::processRouteChanges(")
+        self.assertIn("if(m_retiring.contains(i.key()))continue;", change)
         for guard in ("if(!isSuccessfulRouteDelete(result))",
                       "if(data->InterfaceLuid.Value!=0&&!isRouteAbsent(*data))"):
             failure = function_body(body, guard)
+            self.assertIn("if(m_batchTable)m_batchFailed=true;", failure)
             self.assertIn("returnfalse;", failure)
             self.assertLess(body.index(failure), body.index("m_exclusionRoutes.remove(prefix);"))
         self.assertIn("constboolcaptured=updateCapturedRoutes(data->DestinationPrefix.Prefix.si_family);", body)
@@ -104,7 +143,8 @@ class WindowsErrorAndRouteContracts(unittest.TestCase):
 
     def test_bulk_cleanup_keeps_unconfirmed_routes_for_retry(self) -> None:
         body = self.route_monitor_body("bool WindowsRouteMonitor::flushRouteTable(")
-        self.assertIn("data->InterfaceLuid.Value==0?NO_ERROR:DeleteIpForwardEntry2(data)", body)
+        self.assertIn("constDWORDresult=&table==&m_exclusionRoutes?deleteExclusion(data)"
+                      ":(data->InterfaceLuid.Value?DeleteIpForwardEntry2(data):NO_ERROR);", body)
         guard = "if(!isSuccessfulRouteDelete(result)||(data->InterfaceLuid.Value!=0&&!isRouteAbsent(*data)))"
         failure = function_body(body, guard)
         for action in ("cleaned=false;", "++i;", "continue;"):

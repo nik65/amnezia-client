@@ -10,6 +10,7 @@
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QMetaEnum>
+#include <QSet>
 #include <QTimer>
 #include <QThread>
 
@@ -532,8 +533,20 @@ bool Daemon::deactivate(bool emitSignals) {
 
   // Cleanup routing for excluded addresses.
   const QList<IPAddress> excludedRoutes = m_excludedAddrSet.keys();
+  // An earlier peer or prefix failure still requires ordinary best-effort
+  // cleanup. Never enter the parallel path until both steps succeeded.
+#ifdef Q_OS_WINDOWS
+  // Even a single unresolved route needs an owner snapshot on Windows.
+  // The monitor keeps small groups on the owner and only parallelizes large ones.
+  const bool bulk = networkCleanup && !excludedRoutes.isEmpty();
+#else
+  const bool bulk = networkCleanup && excludedRoutes.size() > 256;
+#endif
+  const auto confirmed = bulk ? wgutils()->deleteExclusionRoutesOnShutdown(excludedRoutes)
+                              : QSet<IPAddress>{};
   for (const IPAddress& route : excludedRoutes) {
-    const bool routeDeleted = wgutils()->deleteExclusionRoute(route);
+    const bool routeDeleted = bulk ? confirmed.contains(route)
+                                   : wgutils()->deleteExclusionRoute(route);
     networkCleanup = routeDeleted && networkCleanup;
     cleaned = routeDeleted && cleaned;
     if (routeDeleted) {
@@ -638,19 +651,23 @@ int Daemon::replaceManagedExclusions(const QString& connectionNonce,
       oldRoutes != before || newRoutes != after || before != current.m_managedExcludedAddresses ||
       !current.m_allowedIPAddressRanges.contains(IPAddress("0.0.0.0/0"))) return Rejected;
 
-  InterfaceConfig desired = current;
+  // Check ownership before building the new ordered snapshot. Repeated
+  // QStringList::removeAll/contains makes large policy changes quadratic.
+  QSet<QString> retained(current.m_excludedAddresses.cbegin(), current.m_excludedAddresses.cend());
   for (const auto& route : before) {
     // Owned managed routes have exactly one daemon reference. Never remove a
     // route shared with a local rule, the endpoint or another generation.
-    if (!desired.m_excludedAddresses.contains(route) || m_excludedAddrSet.value(IPAddress(route)) != 1) return Rejected;
-    desired.m_excludedAddresses.removeAll(route);
+    if (!retained.remove(route) || m_excludedAddrSet.value(IPAddress(route)) != 1) return Rejected;
   }
+  InterfaceConfig desired = current;
+  desired.m_excludedAddresses.removeIf([&](const QString& route) { return !retained.contains(route); });
   for (const auto& route : after) {
     const IPAddress prefix(route);
     for (const auto& host : {current.m_serverIpv4AddrIn, current.m_primaryDnsServer, current.m_secondaryDnsServer}) {
       if (!host.isEmpty() && QHostAddress(host).isInSubnet(prefix.address(), prefix.prefixLength())) return Rejected;
     }
-    if (desired.m_excludedAddresses.contains(route)) return Rejected;
+    // 'after' is already canonical and duplicate-free.
+    if (retained.contains(route)) return Rejected;
     desired.m_excludedAddresses.append(route);
   }
   desired.m_managedExcludedAddresses = after;

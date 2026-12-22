@@ -10,9 +10,35 @@ namespace amnezia::exclusionPolicy {
 // interpreted as an acknowledgement of either policy.
 enum Result { Unsupported = 0, Updated = 1, RolledBack = 2, Uncertain = 3, Rejected = 4 };
 
-template <typename Firewall, typename AddRoute, typename RemoveRoute>
+// A phase closes before any rollback or firewall transition. Backends without
+// a route snapshot keep their existing per-route behavior.
+struct DirectPhase {
+    template <typename Work>
+    bool operator()(Work work) const { return work(); }
+};
+
+template <typename Phase, typename Op>
+bool applyPhase(Phase& phase, const QStringList& routes, Op& op,
+                QStringList* attempted = nullptr)
+{
+    if (routes.isEmpty()) return true;
+    return phase([&] {
+        bool complete = true;
+        for (const auto& route : routes) {
+            // Even a failed native write may have changed the route.
+            if (attempted) attempted->append(route);
+            if (!op(route)) {
+                complete = false;
+                if (attempted) break;  // Undo still attempts every owned route.
+            }
+        }
+        return complete;
+    });
+}
+
+template <typename Firewall, typename AddRoute, typename RemoveRoute, typename Phase = DirectPhase>
 Result replace(const QStringList& before, const QStringList& after,
-               Firewall firewall, AddRoute add, RemoveRoute remove)
+               Firewall firewall, AddRoute add, RemoveRoute remove, Phase phase = {})
 {
     const QSet<QString> oldSet(before.begin(), before.end());
     const QSet<QString> newSet(after.begin(), after.end());
@@ -35,22 +61,14 @@ Result replace(const QStringList& before, const QStringList& after,
         // A failed final commit may already have installed the new permits.
         // Re-establish the common fence before undoing any physical route.
         if (!firewall(common)) return Uncertain;
-        bool restored = true;
-        // A failed OS operation can still have mutated part of its state.
-        for (const auto& route : attemptedAdds) restored = remove(route) && restored;
-        for (const auto& route : attemptedRemovals) restored = add(route) && restored;
+        bool restored = applyPhase(phase, attemptedAdds, remove);
+        restored = applyPhase(phase, attemptedRemovals, add) && restored;
         // Never reopen old bypasses before their routes have been restored.
         if (!restored) return Uncertain;
         return firewall(before) ? RolledBack : Uncertain;
     };
-    for (const auto& route : removed) {
-        attemptedRemovals.append(route);
-        if (!remove(route)) return rollback();
-    }
-    for (const auto& route : added) {
-        attemptedAdds.append(route);
-        if (!add(route)) return rollback();
-    }
+    if (!applyPhase(phase, removed, remove, &attemptedRemovals)) return rollback();
+    if (!applyPhase(phase, added, add, &attemptedAdds)) return rollback();
     if (!firewall(after)) return rollback();
     return Updated;
 }
@@ -60,9 +78,9 @@ Result replace(const QStringList& before, const QStringList& after,
 // restoring old bypasses before removing any new bypasses. Callers provide
 // route callbacks that perform native readback and retain ownership on a
 // failed OS operation.
-template <typename AddRoute, typename RemoveRoute>
+template <typename AddRoute, typename RemoveRoute, typename Phase = DirectPhase>
 Result replaceRoutes(const QStringList& before, const QStringList& after,
-                     AddRoute add, RemoveRoute remove)
+                     AddRoute add, RemoveRoute remove, Phase phase = {})
 {
     const QSet<QString> oldSet(before.begin(), before.end());
     const QSet<QString> newSet(after.begin(), after.end());
@@ -85,33 +103,16 @@ Result replaceRoutes(const QStringList& before, const QStringList& after,
 
     QStringList attemptedAdds, attemptedRemovals;
     const auto rollback = [&]() {
-        bool restored = true;
-        // Restore old physical bypasses first so existing traffic recovers
-        // promptly after a failed transition.
-        for (const auto &route : attemptedRemovals) {
-            restored = add(route) && restored;
-        }
-        // Remove every new route whose add may have partially succeeded.
-        for (const auto &route : attemptedAdds) {
-            restored = remove(route) && restored;
-        }
+        // Restore former bypasses before undoing any additions.
+        bool restored = applyPhase(phase, attemptedRemovals, add);
+        restored = applyPhase(phase, attemptedAdds, remove) && restored;
         return restored ? RolledBack : Uncertain;
     };
 
     // No deny fence exists in this mode, so preserve old bypasses until every
     // new route has a native success/readback receipt.
-    for (const auto &route : added) {
-        attemptedAdds.append(route);
-        if (!add(route)) {
-            return rollback();
-        }
-    }
-    for (const auto &route : removed) {
-        attemptedRemovals.append(route);
-        if (!remove(route)) {
-            return rollback();
-        }
-    }
+    if (!applyPhase(phase, added, add, &attemptedAdds)) return rollback();
+    if (!applyPhase(phase, removed, remove, &attemptedRemovals)) return rollback();
     return Updated;
 }
 }
