@@ -19,6 +19,24 @@ inline bool hasTerminalStartFailure(std::uint32_t expectedState,
   return expectedState == 4 && currentState == 1 && win32ExitCode != 0;
 }
 
+enum class StopObservation { Pending, Stopped, Failed };
+
+// Ordinary stop only. Probe more often during the first second and keep
+// the original 30-second budget, including time spent querying the SCM.
+template <typename Query, typename Elapsed, typename Delay>
+bool waitForOrdinaryStop(Query query, Elapsed elapsed, Delay delay) {
+  constexpr std::int64_t budget = 30000;
+  while (elapsed() < budget) {
+    const auto state = query();
+    const auto now = elapsed();
+    if (state == StopObservation::Failed || now >= budget) return false;
+    if (state == StopObservation::Stopped) return true;
+    const auto interval = now < 1000 ? 100 : 1000;
+    delay(static_cast<unsigned>(interval - now % interval));
+  }
+  return false;
+}
+
 struct StartAttempt {
   bool started = false;
   bool ownsService = false;

@@ -7,11 +7,12 @@
 #include <QMutex>
 #include <QThread>
 namespace RouteApi {
+int mode = -1, sourceCalls = 0, bestCalls = 0;
 QMutex routeLock;
 int simulateReturn = -1;
 QSet<Qt::HANDLE> threadIds;
 Qt::HANDLE snapshotThread = nullptr;
-int deleteCalls = 0;
+int deleteCalls = 0, firstAbsentAfter = 0;
 enum class ShutdownFault { None, RefuseDelete, Keep, Readback, Hidden, DenyLookup };
 Qt::HANDLE subnetThread = nullptr;
 int subnetReadPhase = -1;
@@ -81,6 +82,7 @@ DWORD get(MIB_IPFORWARD_ROW2* row) {
     threadIds.insert(QThread::currentThreadId());
     if (faultDeleted && faultKey(*row)) return ERROR_ACCESS_DENIED;
     ++receipts;
+    if (mode == 18 && bestCalls == 1) return ERROR_ACCESS_DENIED;
     if (faultKey(*row) && ++faultReads == 1 && firstLookup != NO_ERROR) {
         row->InterfaceLuid.Value = 0;  // Failed calls cannot be used as fresh keys.
         return firstLookup;
@@ -94,6 +96,7 @@ DWORD get(MIB_IPFORWARD_ROW2* row) {
     for (const auto& existing : rows) {
         if (same(*row, existing)) { *row = existing; return NO_ERROR; }
     }
+    if (firstAbsentAfter < 0) firstAbsentAfter = deleteCalls;
     return ERROR_NOT_FOUND;
 }
 DWORD table(ADDRESS_FAMILY family, PMIB_IPFORWARD_TABLE2* result) {
@@ -105,6 +108,7 @@ DWORD table(ADDRESS_FAMILY family, PMIB_IPFORWARD_TABLE2* result) {
         race = Race::None;
     }
     ++tableReads;
+    if (mode >= 0) for (auto& r : rows) r.InterfaceIndex = 17;
     *result = static_cast<PMIB_IPFORWARD_TABLE2>(calloc(1, sizeof(MIB_IPFORWARD_TABLE2) + rows.size() * sizeof(MIB_IPFORWARD_ROW2)));
     for (const auto& row : std::as_const(rows)) {
         if (family == AF_UNSPEC || family == row.DestinationPrefix.Prefix.si_family)
@@ -152,7 +156,7 @@ DWORD cancel(HANDLE) { return NO_ERROR; }
 void release(PVOID allocation) { free(allocation); }
 void reset() {
     shutdownFault = ShutdownFault::None;
-    deleteCalls = 0;
+    deleteCalls = firstAbsentAfter = 0;
     subnetThread = nullptr;
     subnetReadPhase = -1;
     faultDeleted = false;
@@ -201,6 +205,70 @@ int countRoute(quint64 luid, quint32 address) {
 }
 }
 
+// Legacy cases deliberately exercise the stock path on an unsupported source API.
+namespace RouteApi {
+DWORD sourceTable(ADDRESS_FAMILY family, PMIB_UNICASTIPADDRESS_TABLE* out) {
+    if (mode < 0) return ERROR_NOT_SUPPORTED;
+    if (family != AF_INET) std::abort();
+    ++sourceCalls;
+    if (mode == 11) return ERROR_ACCESS_DENIED;
+    *out = static_cast<PMIB_UNICASTIPADDRESS_TABLE>(calloc(1, sizeof(MIB_UNICASTIPADDRESS_TABLE)));
+    (*out)->NumEntries = 1;
+    auto& item = (*out)->Table[0];
+    item.Address.Ipv4.sin_family = AF_INET;
+    item.Address.Ipv4.sin_addr.s_addr = htonl(0xc0a80102);
+    item.InterfaceLuid.Value = 2;
+    item.InterfaceIndex = 17;
+    item.DadState = IpDadStatePreferred;
+    item.SkipAsSource = mode == 12;
+    if (mode == 13 && sourceCalls == 2) item.Address.Ipv4.sin_addr.s_addr++;
+    if (mode == 14 && sourceCalls == 2) rows.first().Metric++;
+    if (mode == 15 && sourceCalls == 2) rows.last().Metric++;
+    if (mode == 16 && sourceCalls == 2) rows.append(rows.last());
+    return NO_ERROR;
+}
+DWORD bestRoute(const NET_LUID* luid, NET_IFINDEX index, const SOCKADDR_INET* local,
+                const SOCKADDR_INET* dst, ULONG flags, PMIB_IPFORWARD_ROW2 result, SOCKADDR_INET* source) {
+    QMutexLocker lock(&routeLock);
+    if (mode < 0 || !luid || index || local || !dst || flags || dst->si_family != AF_INET) std::abort();
+    const int call = ++bestCalls;
+    for (auto& row : rows) {
+        if (row.InterfaceLuid.Value != luid->Value || row.DestinationPrefix.PrefixLength != 32 ||
+            row.DestinationPrefix.Prefix.Ipv4.sin_addr.s_addr != dst->Ipv4.sin_addr.s_addr) continue;
+        *result = row;
+        source->Ipv4.sin_family = AF_INET;
+        source->Ipv4.sin_addr.s_addr = htonl(0xc0a80102);
+        if (call == 1) {
+            if (mode == 2) callback(context, nullptr, MibDeleteInstance);
+            if (mode == 3) callback(context, &row, MibDeleteInstance);
+            if (mode == 4) return ERROR_ACCESS_DENIED;
+            if (mode == 5) result->Metric++;
+            if (mode == 17) return ERROR_NOT_FOUND;
+        }
+        if (call == 33) {
+            if (mode == 6) callback(context, nullptr, MibDeleteInstance);
+            if (mode == 7) callback(context, &row, MibDeleteInstance);
+            if (mode == 8) return ERROR_ACCESS_DENIED;
+            if (mode == 9) result->Metric = ++row.Metric;
+            if (mode == 10) result->NextHop.Ipv4.sin_addr.s_addr++;
+            if (mode == 19) source->Ipv4.sin_addr.s_addr++;
+            if (mode == 20) result->DestinationPrefix.PrefixLength = 24;
+            if (mode == 21) return ERROR_FILE_NOT_FOUND;
+            if (mode == 22) return ERROR_NOT_FOUND;
+            if (mode == 23) return ERROR_INVALID_PARAMETER;
+            if (mode == 24) result->Protocol = MIB_IPPROTO_LOCAL;
+            if (mode == 25) result->InterfaceIndex++;
+            if (mode == 26) result->InterfaceLuid.Value++;
+            if (mode == 27) callback(context, nullptr, MibParameterNotification);
+        }
+        return NO_ERROR;
+    }
+    return ERROR_NOT_FOUND;
+}
+}
+#define GetBestRoute2 RouteApi::bestRoute
+#define GetUnicastIpAddressTable RouteApi::sourceTable
+
 #define InitializeIpForwardEntry(row) (*(row) = MIB_IPFORWARD_ROW2{})
 #define CreateIpForwardEntry2 RouteApi::create
 #define DeleteIpForwardEntry2 RouteApi::remove
@@ -216,6 +284,49 @@ class WindowsRouteMonitorTests : public QObject {
     Q_OBJECT
 private slots:
     void init() { RouteApi::reset(); }
+    void shutdownSample_data() {
+        QTest::addColumn<int>("scenario");
+        for (int i = 0; i <= 31; ++i) QTest::newRow(qPrintable(QString::number(i))) << i;
+    }
+    void shutdownSample() {
+        using namespace RouteApi;
+        QFETCH(int, scenario);
+        WindowsRouteMonitor monitor(9, nullptr);
+        QList<IPAddress> keys;
+        QVERIFY(monitor.beginExclusionBatch());
+        for (int i = 1; i <= 257; ++i) {
+            keys.append(IPAddress(QHostAddress(0x0a1f0000u + i)));
+            QVERIFY(monitor.addExclusionRoute(keys.last()));
+        }
+        QVERIFY(monitor.finishExclusionBatch());
+        QVERIFY(monitor.setDetaultRouteCapture(false));
+        mode = scenario;
+        bestCalls = sourceCalls = deleteCalls = receipts = 0;
+        const int before = tableReads;
+        if (mode == 1) callback(context, nullptr, MibDeleteInstance);
+        if (mode == 28) shutdownFault = ShutdownFault::Readback;
+        if (mode == 29) shutdownFault = ShutdownFault::Keep;
+        if (mode == 30) monitor.routeChanged();
+        if (mode == 31) simulateReturn = ERROR_NOT_FOUND;
+        auto done = monitor.deleteExclusionRoutesOnShutdown(keys);
+        mode = -1;
+        simulateReturn = -1;
+        const bool held = QList<int>{4,5,8,9,15,16,18,23,24}.contains(scenario);
+        const int count = scenario == 11 ? 0 : 257 - int(held);
+        QCOMPARE(deleteCalls, count);
+        QCOMPARE(done.size(), count - int(scenario == 28 || scenario == 29 || scenario == 31));
+        if (held) QCOMPARE(rows.size(), scenario == 16 ? 3 : 2);
+        const bool skip = scenario == 11 || scenario == 12 || scenario == 30;
+        const bool fallback = (scenario >= 2 && scenario <= 5) || (scenario >= 13 && scenario <= 18);
+        QCOMPARE(sourceCalls, scenario == 30 ? 0 : skip ? 1 : 2);
+        QCOMPARE(bestCalls, skip ? 0 : fallback ? 32 : 289);
+        QCOMPARE(tableReads - before, 1 + (scenario == 12 ? 1 : skip ? 0 : 2));
+        if (scenario <= 1) QCOMPARE(receipts, 257 + 32);
+        if (QList<int>{6,7,10,19,20,21,22,25,26,27}.contains(scenario))
+            QVERIFY(receipts >= 257 + 32 + 1);
+        if (scenario == 2 || scenario == 3 || scenario == 13 || scenario == 14 || scenario == 17)
+            QCOMPARE(receipts, 2 * 257 + 32);
+    }
     void earlyMissingGroup() {
         using namespace RouteApi;
         WindowsRouteMonitor monitor(9,nullptr);
@@ -657,6 +768,40 @@ private slots:
         QCOMPARE(tableReads, lastRead + 1);
         QCOMPARE(subnetThread, QThread::currentThreadId());
         QCOMPARE(subnetReadPhase, lastRead); // owner subnet deletion precedes shared receipt
+    }
+    void shutdownReadOrder_data() {
+        QTest::addColumn<int>("count");
+        QTest::addColumn<bool>("registered");
+        QTest::newRow("small") << 256 << true;
+        QTest::newRow("no-callback") << 257 << false;
+        QTest::newRow("large") << 257 << true;
+        QTest::newRow("first-feed") << 1263 << true;
+        QTest::newRow("second-feed") << 3541 << true;
+    }
+    void shutdownReadOrder() {
+        using namespace RouteApi;
+        QFETCH(int, count);
+        QFETCH(bool, registered);
+        noRegistration = !registered;
+        WindowsRouteMonitor monitor(9, nullptr);
+        QList<IPAddress> keys;
+        QVERIFY(monitor.beginExclusionBatch());
+        for (int i = 1; i <= count; ++i) {
+            keys.append(IPAddress(QHostAddress(0x0a1f0000u + i)));
+            QVERIFY(monitor.addExclusionRoute(keys.last()));
+        }
+        QVERIFY(monitor.finishExclusionBatch());
+        QVERIFY(monitor.setDetaultRouteCapture(false));
+        receipts = deleteCalls = 0;
+        const int tables = tableReads;
+        firstAbsentAfter = -1;
+        const auto confirmed = monitor.deleteExclusionRoutesOnShutdown(keys);
+        QCOMPARE(confirmed.size(), count);
+        QCOMPARE(rows.size(), 1);
+        QCOMPARE(deleteCalls, count);
+        QCOMPARE(receipts, 2 * count);
+        QCOMPARE(tableReads, tables + 1);
+        QCOMPARE(firstAbsentAfter, registered && count > 256 ? count : 1);
     }
     void shutdownReceipts_data() {
         QTest::addColumn<int>("fault");

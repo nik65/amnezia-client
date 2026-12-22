@@ -5,8 +5,12 @@
 #include "windowsroutemonitor.h"
 
 #include <QScopeGuard>
+#include <QSemaphore>
 #include <QThread>
 #include <QThreadPool>
+#include <algorithm>
+#include <set>
+#include <tuple>
 #include <vector>
 #include <utility>
 
@@ -185,6 +189,195 @@ static DWORD deleteExclusion(const MIB_IPFORWARD_ROW2* data, DeleteStage* stage 
   if (stage) *stage = DeleteStage::Delete;
   return DeleteIpForwardEntry2(data);
 }
+
+// Per-stop evidence only. Snapshots admit a lookup method, never a deletion.
+namespace shutdown14 {
+using Row = MIB_IPFORWARD_ROW2;
+using Path = std::tuple<quint64, ULONG, ULONG>;
+using Route = std::tuple<quint64, ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, ULONG>;
+using Source = std::tuple<quint64, ULONG, ULONG, ULONG, ULONG>;
+struct Snapshot {
+  std::vector<Route> routes;
+  std::vector<Source> sources;
+  bool validSource(const Row& row, ULONG ip) const {
+    const auto start = std::lower_bound(sources.begin(), sources.end(),
+        Source{row.InterfaceLuid.Value, row.InterfaceIndex, ip, 0, 0});
+    for (auto it = start; it != sources.end(); ++it) {
+      const auto [luid, index, addr, dad, skip] = *it;
+      if (luid != row.InterfaceLuid.Value || index != row.InterfaceIndex || (ip && addr != ip)) break;
+      if (addr && dad == IpDadStatePreferred && !skip) return true;
+    }
+    return false;
+  }
+};
+struct Slot {
+  bool eligible{}, sampled{}, probed{}, fast{}, exact{}, changed{}, conflict{};
+  DWORD error{}, bestStatus{};
+  ULONG index{};
+  bool check(const Row& row, const Row& key) {
+    if (!sameExclusionKey(row, key)) return false;
+    if (!matchesExclusion(row, key)) conflict = true;
+    return !conflict && row.NextHop.si_family == AF_INET && row.InterfaceIndex == index;
+  }
+  bool best(const Row& key, const Snapshot& snapshot) {
+    NET_LUID luid = key.InterfaceLuid;
+    SOCKADDR_INET src{}, dst = key.DestinationPrefix.Prefix;
+    Row row{};
+    bestStatus = GetBestRoute2(&luid, 0, nullptr, &dst, 0, &row, &src);
+    if (bestStatus) {
+      if (!isSuccessfulRouteDelete(bestStatus) && bestStatus != ERROR_NOT_SUPPORTED)
+        error = bestStatus;
+      return false;
+    }
+    return check(row, key) && src.si_family == AF_INET && src.Ipv4.sin_addr.s_addr &&
+           snapshot.validSource(row, src.Ipv4.sin_addr.s_addr);
+  }
+};
+
+struct Plan {
+  const std::atomic_int& pending;
+  const std::atomic<quint64>& tagged;
+  std::vector<Slot> slots14;
+  Snapshot verified;
+  unsigned flags = 1, snapshotMask{}, sampled{}, matched{};
+  size_t eligible{};
+  DWORD routeStatus[2]{}, sourceStatus[2]{}, sampleError{}, hardError{};
+  int pendingBefore{}, pendingAfter{};
+  quint64 taggedBefore{}, taggedAfter{};
+
+  bool snapshot(Snapshot& out, int pass, const Row* rows,
+                const QHash<IPAddress, qsizetype>& index) {
+    PMIB_IPFORWARD_TABLE2 table = nullptr;
+    PMIB_UNICASTIPADDRESS_TABLE sources = nullptr;
+    auto release = qScopeGuard([&] {
+      if (table) FreeMibTable(table);
+      if (sources) FreeMibTable(sources);
+    });
+    sourceStatus[pass] = GetUnicastIpAddressTable(AF_INET, &sources);
+    snapshotMask |= 2u << (pass * 2);
+    if (!sourceStatus[pass] && sources) {
+      routeStatus[pass] = GetIpForwardTable2(AF_INET, &table);
+      snapshotMask |= 1u << (pass * 2);
+    }
+    for (DWORD code : {routeStatus[pass], sourceStatus[pass]}) {
+      if (code && code != ERROR_NOT_SUPPORTED && !hardError)
+        hardError = isSuccessfulRouteDelete(code) ? ERROR_INVALID_DATA : code;
+    }
+    if (routeStatus[pass] || sourceStatus[pass] || !table || !sources) {
+      flags |= 2;
+      return false;
+    }
+    for (ULONG i = 0; i < sources->NumEntries; ++i) {
+      const auto& r = sources->Table[i];
+      if (r.Address.si_family != AF_INET) flags |= 4;
+      out.sources.emplace_back(r.InterfaceLuid.Value, r.InterfaceIndex, r.Address.Ipv4.sin_addr.s_addr,
+                               r.DadState, r.SkipAsSource);
+    }
+    std::sort(out.sources.begin(), out.sources.end());
+    std::vector<unsigned> seen(slots14.size()), owned(slots14.size());
+    for (ULONG i = 0; i < table->NumEntries; ++i) {
+      const auto& r = table->Table[i];
+      const auto& ip = r.DestinationPrefix;
+      if (ip.Prefix.si_family != AF_INET || ip.PrefixLength > 32) { flags |= 4; continue; }
+      out.routes.emplace_back(r.InterfaceLuid.Value, r.InterfaceIndex, ipv4PrefixAddress(ip),
+          ip.PrefixLength, r.NextHop.si_family, r.NextHop.Ipv4.sin_addr.s_addr, r.Protocol, r.Metric);
+      if (ip.PrefixLength != 32) continue;
+      auto it = index.constFind(IPAddress(QHostAddress(ipv4PrefixAddress(ip)), 32));
+      if (it == index.cend()) continue;
+      const auto k = it.value();
+      auto& slot = slots14[k];
+      if (!slot.eligible) continue;
+      if (!pass && !seen[k]) slot.index = r.InterfaceIndex;
+      ++seen[k];
+      if (sameExclusionKey(r, rows[k]) && ++owned[k] > 1) slot.conflict = true;
+      if (!slot.check(r, rows[k]) || !r.InterfaceIndex || !out.validSource(r, 0)) flags |= 4;
+    }
+    for (size_t k = 0; k < seen.size(); ++k)
+      if (slots14[k].eligible && seen[k] != 1) flags |= 4;
+    std::sort(out.routes.begin(), out.routes.end());
+    return true;
+  }
+
+  void prepare(bool ready, quint64 tunnel, const Row* rows, qsizetype hosts,
+               const QHash<IPAddress, qsizetype>& index) {
+    std::vector<size_t> order;
+    for (qsizetype i=0; i<hosts; ++i) {
+      if (rows[i].InterfaceLuid.Value == tunnel || rows[i].NextHop.si_family != AF_INET ||
+          !rows[i].NextHop.Ipv4.sin_addr.s_addr) continue;
+      slots14[i].eligible = true;
+      order.push_back(i);
+    }
+    eligible = order.size();
+    if (!ready || eligible <= 256) return;
+    flags = 0;
+    pendingBefore = pending.load(std::memory_order_acquire);
+    taggedBefore = tagged.load(std::memory_order_acquire);
+    if (snapshot(verified, 0, rows, index) && !flags) {
+      std::sort(order.begin(), order.end(), [rows](size_t a, size_t b) {
+        return ipv4PrefixAddress(rows[a].DestinationPrefix) < ipv4PrefixAddress(rows[b].DestinationPrefix);
+      });
+      std::set<Path> paths;
+      std::vector<size_t> sample;
+      for (auto i : order) {
+        if (paths.emplace(rows[i].InterfaceLuid.Value, slots14[i].index,
+                          rows[i].NextHop.Ipv4.sin_addr.s_addr).second) sample.push_back(i);
+      }
+      if (sample.size() > 32) flags |= 4;
+      if (!flags) {
+        for (size_t j=0; sample.size()<32 && j<32; ++j) {
+          const auto k = order[j*(eligible-1)/31];
+          if (std::find(sample.begin(), sample.end(), k) == sample.end()) sample.push_back(k);
+        }
+        for (auto i : sample) {
+          auto& slot = slots14[i];
+          ++sampled;
+          slot.sampled = true;
+          const bool ok = slot.best(rows[i], verified);
+          Row exact = rows[i];
+          const DWORD status = GetIpForwardEntry2(&exact);
+          if (!sampleError) sampleError = slot.bestStatus ? slot.bestStatus : status;
+          if (!isSuccessfulRouteDelete(status)) slot.error = status;
+          const bool same = !status && slot.check(exact, rows[i]);
+          if (same && ok) ++matched;
+          else flags |= 8;
+          slot.bestStatus = NO_ERROR;
+        }
+      }
+      Snapshot after;
+      if (snapshot(after, 1, rows, index) &&
+          (after.routes != verified.routes || after.sources != verified.sources)) flags |= 16;
+    }
+    pendingAfter = pending.load(std::memory_order_acquire);
+    taggedAfter = tagged.load(std::memory_order_acquire);
+    if (pendingBefore != pendingAfter) flags |= 32;
+    if (taggedBefore != taggedAfter) flags |= 64;
+  }
+
+  DWORD remove(size_t i, const Row& key, DeleteStage& stage) {
+    auto& slot = slots14[i];
+    if (hardError && slot.eligible) slot.error = hardError;
+    if (!flags && slot.eligible) {
+      const auto p = pending.load(std::memory_order_acquire);
+      const auto t = tagged.load(std::memory_order_acquire);
+      slot.probed = true;
+      const bool ok = slot.best(key, verified);
+      slot.changed = t != tagged.load(std::memory_order_acquire) ||
+                     p != pending.load(std::memory_order_acquire);
+      if (ok && !slot.changed) {
+        slot.fast = true;
+        stage = DeleteStage::Delete;
+        return DeleteIpForwardEntry2(&key);
+      }
+    }
+    if (slot.error || slot.conflict) {
+      stage = slot.error ? DeleteStage::PreRead : DeleteStage::Ownership;
+      return slot.error ? slot.error : ERROR_INVALID_DATA;
+    }
+    slot.exact = true;
+    return deleteExclusion(&key, &stage);
+  }
+};
+} // namespace shutdown14
 
 // Both route selection and capture ignore the tunnel and our exclusion rows.
 // Compact only these private IP Helper snapshots, preserving tie-break order.
@@ -977,32 +1170,63 @@ QSet<IPAddress> WindowsRouteMonitor::deleteExclusionRoutesOnShutdown(
   std::vector<Receipt> receipts(copies.size());
   const MIB_IPFORWARD_ROW2* rows = copies.data();
   auto* results = receipts.data();
-  const auto remove = [rows, results](size_t i) {
+  shutdown14::Plan plan{m_pendingRouteChanges, m_exclusionChanges};
+  plan.slots14.resize(copies.size());
+  try {
+    plan.prepare(m_routeHandle && m_routeHandle != INVALID_HANDLE_VALUE &&
+                 !m_batchFailed && m_batchDeleted.isEmpty() && m_retiring.isEmpty() &&
+                 !m_routeChangeTimer.isActive(), m_luid, rows, hostCount, index);
+  } catch (...) {
+    plan.flags |= 128;
+  }
+  const auto remove = [rows, results, &plan](size_t i) {
     auto& result = results[i];
-    result.status = deleteExclusion(rows + i, &result.stage);
+    result.status = plan.remove(i, rows[i], result.stage);
+  };
+  const auto confirm = [rows, results](size_t i) {
+    auto& result = results[i];
     if (isSuccessfulRouteDelete(result.status)) result.confirm(rows[i]);
   };
   size_t processed = 0;
   if (hostCount > 256 && m_routeHandle && m_routeHandle != INVALID_HANDLE_VALUE) {
-    std::atomic_size_t next{0};
-    const auto drain = [remove, count = size_t(hostCount), &next] {
+    // Keep the ownership read adjacent to Delete. Verify each eligible key
+    // against the smaller table only after all host deletions have finished.
+    std::atomic_size_t nextDelete{0}, nextRead{0};
+    QSemaphore deleted, readReady;
+    const auto drain = [count = size_t(hostCount)](auto& next, auto op) {
       for (;;) {
         const auto i = next.fetch_add(1, std::memory_order_relaxed);
         if (i >= count) break;
-        remove(i);
+        op(i);
       }
     };
     QThreadPool pool;
     pool.setMaxThreadCount(3);
-    for (int i = 0; i < 3; ++i) pool.tryStart(drain);
-    drain();
+    int workers = 0;
+    for (int i = 0; i < 3; ++i) {
+      if (pool.tryStart([&] {
+            drain(nextDelete, remove);
+            deleted.release();
+            readReady.acquire();
+            drain(nextRead, confirm);
+          })) ++workers;
+    }
+    drain(nextDelete, remove);
+    if (workers) {
+      deleted.acquire(workers);
+      readReady.release(workers);
+    }
+    drain(nextRead, confirm);
     if (!pool.waitForDone()) {
       for (const auto& prefix : std::as_const(keys)) m_retiring.insert(prefix);
       return {};
     }
     processed = size_t(hostCount);
   }
-  for (; processed < copies.size(); ++processed) remove(processed);
+  for (; processed < copies.size(); ++processed) {
+    remove(processed);
+    confirm(processed);
+  }
 
   // Neither a native delete nor repeated point misses alone are sufficient.
   if (!copies.empty()) {

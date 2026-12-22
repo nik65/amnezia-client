@@ -37,7 +37,7 @@ using ServiceDelay = std::function<void(unsigned)>;
 
 static bool stopAndDeleteTunnelService(
     SC_HANDLE service, const ServiceCancellation& cancelled = {},
-    const ServiceDelay& delay = {});
+    const ServiceDelay& delay = {}, bool ordinaryStop = false);
 static bool waitForServiceStatus(SC_HANDLE service, DWORD expectedStatus,
                                  const ServiceCancellation& cancelled = {},
                                  const ServiceDelay& delay = {});
@@ -75,7 +75,7 @@ bool WindowsTunnelService::stop() {
   bool stopped = true;
   SC_HANDLE service = (SC_HANDLE)m_service;
   if (service) {
-    stopped = stopAndDeleteTunnelService(service);
+    stopped = stopAndDeleteTunnelService(service, {}, {}, true);
     CloseServiceHandle(service);
     m_service = nullptr;
   }
@@ -313,7 +313,7 @@ bool WindowsTunnelService::start(const QString& configData) {
 
 static bool stopAndDeleteTunnelService(
     SC_HANDLE service, const ServiceCancellation& cancelled,
-    const ServiceDelay& delay) {
+    const ServiceDelay& delay, bool ordinaryStop) {
   SERVICE_STATUS status;
   if (!QueryServiceStatus(service, &status)) {
     WindowsUtils::windowsLog("Failed to retrieve the service status");
@@ -334,7 +334,24 @@ static bool stopAndDeleteTunnelService(
       return false;
     }
 
-    if (!waitForServiceStatus(service, SERVICE_STOPPED, cancelled, delay)) {
+    const auto waitForStop = [&] {
+      if (!ordinaryStop)
+        return waitForServiceStatus(service, SERVICE_STOPPED, cancelled, delay);
+      using amnezia::windowsTunnel::StopObservation;
+      QElapsedTimer clock;
+      clock.start();
+      return amnezia::windowsTunnel::waitForOrdinaryStop(
+          [&] {
+            if (!QueryServiceStatus(service, &status)) {
+              WindowsUtils::windowsLog("Failed to retrieve the service status");
+              return StopObservation::Failed;
+            }
+            return status.dwCurrentState == SERVICE_STOPPED
+                       ? StopObservation::Stopped : StopObservation::Pending;
+          },
+          [&] { return clock.elapsed(); }, [](unsigned ms) { Sleep(ms); });
+    };
+    if (!waitForStop()) {
       logger.error() << "Unable to stop the service";
       return false;
     }

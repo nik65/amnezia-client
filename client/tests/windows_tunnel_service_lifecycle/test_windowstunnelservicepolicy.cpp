@@ -13,6 +13,35 @@ namespace {
 
 using amnezia::windowsTunnel::StartAttempt;
 
+void ordinaryStopTiming() {
+  using namespace amnezia::windowsTunnel;
+  const auto check = [](int ready, int fail, int expected, bool ok) {
+    int now = 0;
+    const bool stopped = waitForOrdinaryStop(
+        [&] {
+          if (now == fail) return StopObservation::Failed;
+          return now >= ready ? StopObservation::Stopped : StopObservation::Pending;
+        },
+        [&] { return now; }, [&](unsigned ms) {
+          assert(ms && ms <= 1000);
+          now += ms;
+        });
+    assert(stopped == ok && now == expected);
+  };
+  check(0, -1, 0, true);
+  check(50, -1, 100, true);
+  check(100, -1, 100, true);
+  check(999, -1, 1000, true);
+  check(1001, -1, 2000, true);
+  check(29000, -1, 29000, true);
+  check(30000, -1, 30000, false);
+  check(99999, 100, 100, false);
+  int now = 0;
+  assert(!waitForOrdinaryStop(
+      [&] { now = 30001; return StopObservation::Stopped; },
+      [&] { return now; }, [](unsigned) { assert(false); }));
+}
+
 void retryAfterOwnedCleanup() {
   int attempts = 0;
   int cleanupCalls = 0;
@@ -226,6 +255,7 @@ void unownedFailureCannotTriggerCleanupOrRetry() {
 }  // namespace
 
 int main() {
+  ordinaryStopTiming();
   assert(amnezia::windowsTunnel::hasTerminalStartFailure(4, 1, 1066));
   assert(amnezia::windowsTunnel::hasTerminalStartFailure(4, 1, 5));
   assert(!amnezia::windowsTunnel::hasTerminalStartFailure(4, 1, 0));
