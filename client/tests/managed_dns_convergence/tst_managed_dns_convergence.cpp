@@ -1,3 +1,7 @@
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#endif
 #include <QtTest/QtTest>
 
 #include "core/utils/managedDnsConvergence.h"
@@ -22,6 +26,9 @@ private slots:
     void freshLogicalSessionRestoresOneImmediateReconnect();
     void externalReconnectPreservesPendingAtTheSameDeadline();
     void partialCyclesStillRunADailyFullSweep();
+#ifdef Q_OS_WIN
+    void windowsIpv4DiscardsLateCompletion();
+#endif
 };
 
 void ManagedDnsConvergenceTest::retriesOnlyFailuresAndKeepsSuccessfulResults()
@@ -267,6 +274,102 @@ void ManagedDnsConvergenceTest::partialCyclesStillRunADailyFullSweep()
             originalFullSweep, latePartialSuccess,
             now, refreshIntervalSeconds));
 }
+
+#ifdef Q_OS_WIN
+#include <QHostInfo>
+#include <QWinEventNotifier>
+#include <QtEndian>
+#include <atomic>
+
+// No DNS or networking. Keep the real event, Qt notifier and cancellation drain.
+namespace ResolverStub {
+static HANDLE event;
+static int requests, cancels;
+static std::atomic<int> completions, releases, cleanups;
+static bool ipv4Only;
+
+static int startup(WORD, WSADATA *) { return 0; }
+static int submit(PCWSTR, PCWSTR, DWORD ns, LPGUID provider, const ADDRINFOEXW *hints,
+                  PADDRINFOEXW *result, timeval *, OVERLAPPED *op,
+                  LPLOOKUPSERVICE_COMPLETION_ROUTINE, HANDLE *token)
+{
+    ++requests;
+    ipv4Only &= ns == NS_DNS && !provider && hints && hints->ai_family == AF_INET;
+    auto *address = new sockaddr_in{};
+    address->sin_family = AF_INET;
+    address->sin_addr.s_addr = qToBigEndian<quint32>(0xc0000201u);
+    *result = new ADDRINFOEXW{};
+    (*result)->ai_addr = reinterpret_cast<sockaddr *>(address);
+    (*result)->ai_addrlen = sizeof(*address);
+    (*result)->ai_family = AF_INET;
+    *token = event = op->hEvent;
+    return WSA_IO_PENDING;
+}
+static int cancel(HANDLE *token)
+{
+    if (*token == event) ++cancels;
+    return WSA_INVALID_HANDLE; // The provider has committed success but has not signalled yet.
+}
+static void release(PADDRINFOEXW result)
+{
+    delete reinterpret_cast<sockaddr_in *>(result->ai_addr);
+    delete result;
+    ++releases;
+}
+}
+
+#define WSAStartup ResolverStub::startup
+#define WSACleanup() (++ResolverStub::cleanups)
+#define GetAddrInfoExW ResolverStub::submit
+#define GetAddrInfoExCancel ResolverStub::cancel
+#define GetAddrInfoExOverlappedResult(op) (++ResolverStub::completions, 0)
+#define FreeAddrInfoExW ResolverStub::release
+#define ntohl(value) qFromBigEndian<quint32>(value)
+#include "core/controllers/windowsManagedIpv4.h"
+#undef ntohl
+#undef FreeAddrInfoExW
+#undef GetAddrInfoExOverlappedResult
+#undef GetAddrInfoExCancel
+#undef GetAddrInfoExW
+#undef WSACleanup
+#undef WSAStartup
+
+void ManagedDnsConvergenceTest::windowsIpv4DiscardsLateCompletion()
+{
+    ResolverStub::requests = ResolverStub::cancels = 0;
+    ResolverStub::completions = ResolverStub::releases = ResolverStub::cleanups = 0;
+    ResolverStub::ipv4Only = true;
+    int delivered = 0, timeouts = 0;
+    QList<QHostAddress> addresses;
+    WindowsManagedIpv4 resolver;
+    auto request = [&] {
+        resolver.lookup(QStringLiteral("route.test"), QDeadlineTimer(8000),
+                        [&] { ++timeouts; }, [&](const QHostInfo &result) {
+                            ++delivered;
+                            addresses = result.addresses();
+                        });
+    };
+    request();
+    QCOMPARE(ResolverStub::requests, 1);
+    QVERIFY(SetEvent(ResolverStub::event));
+    QTRY_COMPARE(delivered, 1);
+    QVERIFY(ResolverStub::ipv4Only);
+    QCOMPARE(addresses, QList<QHostAddress>{ QHostAddress(QStringLiteral("192.0.2.1")) });
+
+    request();
+    QCOMPARE(ResolverStub::requests, 2);
+    resolver.cancel();
+    QCOMPARE(ResolverStub::cancels, 1);
+    QVERIFY(SetEvent(ResolverStub::event));
+    QTRY_COMPARE(ResolverStub::cleanups.load(), 2);
+    QCoreApplication::processEvents();
+    QCOMPARE(ResolverStub::completions.load(), 2);
+    QCOMPARE(ResolverStub::releases.load(), 2);
+    QVERIFY(ResolverStub::ipv4Only);
+    QCOMPARE(delivered, 1);
+    QCOMPARE(timeouts, 0);
+}
+#endif
 
 QTEST_GUILESS_MAIN(ManagedDnsConvergenceTest)
 

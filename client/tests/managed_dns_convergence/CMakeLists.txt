@@ -20,6 +20,11 @@ add_executable(managed_dns_convergence_tests
 target_include_directories(managed_dns_convergence_tests PRIVATE "${CLIENT_ROOT}")
 target_link_libraries(managed_dns_convergence_tests PRIVATE Qt6::Core Qt6::Test)
 
+if(WIN32)
+    find_package(Qt6 REQUIRED COMPONENTS Network)
+    target_link_libraries(managed_dns_convergence_tests PRIVATE Qt6::Network)
+endif()
+
 if(MSVC)
     target_compile_options(managed_dns_convergence_tests PRIVATE /W4 /WX /permissive-)
 else()
