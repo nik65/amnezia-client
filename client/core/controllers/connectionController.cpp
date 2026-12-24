@@ -40,6 +40,10 @@
 #include "core/models/containerConfig.h"
 #include "core/models/protocolConfig.h"
 
+#ifdef Q_OS_WIN
+#include "windowsManagedIpv4.h"
+
+#endif
 using namespace amnezia;
 using namespace ProtocolUtils;
 
@@ -2103,9 +2107,13 @@ void ConnectionController::cancelClientManagedSitesResolve()
     ++m_clientManagedSitesResolveGeneration;
     m_serverRoutingRulesClientResolveTimer.stop();
     m_clientManagedSitesLookupTimeoutTimer.stop();
+#ifdef Q_OS_WIN
+    if (m_windowsManagedIpv4) m_windowsManagedIpv4->cancel();
+#else
     if (m_clientManagedSitesLookupId >= 0) {
         QHostInfo::abortHostLookup(m_clientManagedSitesLookupId);
     }
+#endif
     m_clientManagedSitesLookupId = -1;
     m_isClientManagedSitesResolveInProgress = false;
     m_clientManagedSitesResolveServerId.clear();
@@ -2289,8 +2297,25 @@ void ConnectionController::resolveNextClientManagedSite()
     const QString domain = m_clientManagedSitesResolveQueue.takeFirst();
     const int resolveGeneration = m_clientManagedSitesResolveGeneration;
     m_clientManagedSitesCurrentDomain = domain;
+#ifdef Q_OS_WIN
+    const qint64 remainingMs = m_clientManagedSitesResolveDeadline.remainingTime();
+    const int lookupTimeoutMs = remainingMs < 0
+            ? serverRoutingRulesClientResolveLookupTimeoutMs
+            : qMin(serverRoutingRulesClientResolveLookupTimeoutMs,
+                   static_cast<int>(qMin<qint64>(remainingMs, (std::numeric_limits<int>::max)())));
+    if (lookupTimeoutMs <= 0) {
+        onClientManagedSiteResolveTimeout();
+        return;
+    }
+    const QDeadlineTimer expiry(lookupTimeoutMs, Qt::PreciseTimer);
+    m_clientManagedSitesLookupTimeoutTimer.start(lookupTimeoutMs);
+    if (!m_windowsManagedIpv4) m_windowsManagedIpv4 = std::make_shared<WindowsManagedIpv4>();
+    m_windowsManagedIpv4->lookup(domain, expiry, [this] { onClientManagedSiteResolveTimeout(); },
+#else
     m_clientManagedSitesLookupId = QHostInfo::lookupHost(
-            domain, this, [this, serverId, domain, resolveGeneration](const QHostInfo &hostInfo) {
+            domain, this,
+#endif
+            [this, serverId, domain, resolveGeneration](const QHostInfo &hostInfo) {
         if (resolveGeneration != m_clientManagedSitesResolveGeneration) {
             return;
         }
@@ -2345,6 +2370,7 @@ void ConnectionController::resolveNextClientManagedSite()
                  << resolvedIps.size() << "IPv4 addresses";
         resolveNextClientManagedSite();
     });
+#ifndef Q_OS_WIN
     const qint64 remainingMs = m_clientManagedSitesResolveDeadline.remainingTime();
     const int lookupTimeoutMs = remainingMs < 0
             ? serverRoutingRulesClientResolveLookupTimeoutMs
@@ -2355,6 +2381,7 @@ void ConnectionController::resolveNextClientManagedSite()
         return;
     }
     m_clientManagedSitesLookupTimeoutTimer.start(lookupTimeoutMs);
+#endif
 }
 
 void ConnectionController::onClientManagedSiteResolveTimeout()
@@ -2364,12 +2391,18 @@ void ConnectionController::onClientManagedSiteResolveTimeout()
     }
 
     const QString domain = m_clientManagedSitesCurrentDomain;
+#ifdef Q_OS_WIN
+    if (m_windowsManagedIpv4) m_windowsManagedIpv4->cancel();
+#else
     const int lookupId = m_clientManagedSitesLookupId;
+#endif
     m_clientManagedSitesLookupId = -1;
     m_clientManagedSitesCurrentDomain.clear();
+#ifndef Q_OS_WIN
     if (lookupId >= 0) {
         QHostInfo::abortHostLookup(lookupId);
     }
+#endif
     qDebug() << "ConnectionController: client-side managed site resolve timed out";
     m_clientManagedSitesConvergence.recordFailure(domain);
     resolveNextClientManagedSite();

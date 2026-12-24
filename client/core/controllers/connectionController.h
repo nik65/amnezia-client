@@ -27,6 +27,10 @@
 
 using namespace amnezia;
 
+#ifdef Q_OS_WIN
+class WindowsManagedIpv4;
+
+#endif
 class ConnectionController : public QObject
 {
     Q_OBJECT
@@ -282,6 +286,9 @@ private:
     QStringList m_clientManagedSitesResolveQueue;
     amnezia::managedDnsConvergence::State m_clientManagedSitesConvergence;
     QString m_clientManagedSitesCurrentDomain;
+#ifdef Q_OS_WIN
+    std::shared_ptr<WindowsManagedIpv4> m_windowsManagedIpv4;
+#endif
     int m_clientManagedSitesLookupId = -1;
     bool m_clientManagedSitesResolveSnapshotCaptured = false;
     bool m_clientManagedSitesResolveIsFullSweep = false;
