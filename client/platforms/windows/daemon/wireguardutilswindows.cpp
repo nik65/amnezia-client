@@ -457,12 +457,14 @@ amnezia::exclusionPolicy::Result WireguardUtilsWindows::replaceExclusionPolicy(
   };
   // Batch only live replacements. During activation the tunnel interface
   // is still settling and there is no connected policy to replace.
-  const auto phase = [this](const auto& writes) {
+  const WindowsRouteMonitor::ReadbackBudget budget(before.m_managedExcludedAddresses,
+                                                   after.m_managedExcludedAddresses);
+  const auto phase = [this, &budget](const auto& writes) {
     if (!m_routeMonitor || !m_routeMonitor->beginExclusionBatch()) return false;
     auto close = qScopeGuard([this] { m_routeMonitor->finishExclusionBatch(); });
     const bool written = writes();
     close.dismiss();
-    const bool verified = m_routeMonitor->finishExclusionBatch();
+    const bool verified = m_routeMonitor->finishExclusionBatch(&budget);
     return written && verified;
   };
   if (!before.m_killSwitchEnabled) {

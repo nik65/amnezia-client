@@ -14,6 +14,8 @@
 #include <atomic>
 
 #include <QHash>
+#include <QDeadlineTimer>
+#include <QStringList>
 #include <QList>
 #include <QMap>
 #include <QObject>
@@ -34,7 +36,12 @@ class WindowsRouteMonitor final : public QObject {
   // Synchronous, non-nestable phase on the monitor thread. Always finish a
   // successful begin, even after an error, before starting the caller's rollback.
   bool beginExclusionBatch();
-  bool finishExclusionBatch();
+  struct ReadbackBudget {
+    ReadbackBudget(const QStringList& before, const QStringList& after);
+    QDeadlineTimer request;
+    qint64 phaseMs;
+  };
+  bool finishExclusionBatch(const ReadbackBudget* budget = nullptr);
   bool addExclusionRoute(const IPAddress& prefix);
   bool deleteExclusionRoute(const IPAddress& prefix);
   QSet<IPAddress> deleteExclusionRoutesOnShutdown(const QList<IPAddress>& routes);
@@ -61,7 +68,7 @@ class WindowsRouteMonitor final : public QObject {
   bool confirmIpv4Exclusions() const;
   bool updateInterfaceMetrics(int family);
   bool updateCapturedRoutes(int family);
-  bool updateCapturedRoutes(int family, void* table);
+  bool updateCapturedRoutes(int family, void* table, bool verifyOnly = false);
   void processRouteChanges();
 
   PMIB_IPFORWARD_TABLE2 m_batchTable = nullptr;

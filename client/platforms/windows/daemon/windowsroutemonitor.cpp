@@ -4,6 +4,7 @@
 
 #include "windowsroutemonitor.h"
 
+#include <QElapsedTimer>
 #include <QScopeGuard>
 #include <QSemaphore>
 #include <QThread>
@@ -686,11 +687,12 @@ bool WindowsRouteMonitor::updateCapturedRoutes(int family) {
   return false;
 }
 
-bool WindowsRouteMonitor::updateCapturedRoutes(int family, void* ptable) {
+bool WindowsRouteMonitor::updateCapturedRoutes(int family, void* ptable, bool verifyOnly) {
   PMIB_IPFORWARD_TABLE2 table = reinterpret_cast<PMIB_IPFORWARD_TABLE2>(ptable);
   if (!m_defaultRouteCapture) {
     return true;
   }
+  QSet<IPAddress> verified;
   bool updated = true;
 
   for (ULONG i = 0; i < table->NumEntries; i++) {
@@ -727,6 +729,16 @@ bool WindowsRouteMonitor::updateCapturedRoutes(int family, void* ptable) {
     // If we get here, this route should be cloned.
     IPAddress prefix(destination, row->DestinationPrefix.PrefixLength);
     MIB_IPFORWARD_ROW2* data = m_clonedRoutes.value(prefix, nullptr);
+    if (verifyOnly) {
+      if (!data) return false;
+      if (verified.contains(prefix)) continue;
+      MIB_IPFORWARD_ROW2 observed = *data;
+      if (GetIpForwardEntry2(&observed) != NO_ERROR ||
+          !sameExclusionKey(observed, *data) || !matchesExclusion(observed, *data))
+        return false;
+      verified.insert(prefix);
+      continue;
+    }
     if (data != nullptr) {
       // Count the number of matching entries in the main table.
       data->Age++;
@@ -780,6 +792,8 @@ bool WindowsRouteMonitor::updateCapturedRoutes(int family, void* ptable) {
     m_clonedRoutes.insert(prefix, data);
     data->Age++;
   }
+
+  if (verifyOnly) return verified.size() == m_clonedRoutes.size();
 
   // Finally scan for any routes which were removed from the table. We do this
   // by reusing the age field to count the number of matching entries in the
@@ -901,7 +915,26 @@ bool WindowsRouteMonitor::confirmIpv4Exclusions() const {
   return true;
 }
 
-bool WindowsRouteMonitor::finishExclusionBatch() {
+WindowsRouteMonitor::ReadbackBudget::ReadbackBudget(
+    const QStringList& before, const QStringList& after) {
+  // Mirror the client's replace classification using canonical managed routes,
+  // not the physical table (which includes e.g. the endpoint). Both forward
+  // and undo phases share the same service-side limit for additional reads.
+  constexpr int limit = 256;
+  bool large = before.size() > limit || after.size() > limit;
+  if (!large) {
+    QSet<QString> removed(before.cbegin(), before.cend());
+    int added = 0;
+    for (const auto& route : after) {
+      if (!removed.remove(route)) ++added;
+    }
+    large = added + removed.size() > limit;
+  }
+  request = QDeadlineTimer(large ? 60000 : 5000, Qt::PreciseTimer);
+  phaseMs = large ? 2000 : 250;
+}
+
+bool WindowsRouteMonitor::finishExclusionBatch(const ReadbackBudget* budget) {
   if (QThread::currentThread() != thread() || !m_batchTable) return false;
   FreeMibTable(m_batchTable);
   m_batchTable = nullptr;
@@ -923,40 +956,71 @@ bool WindowsRouteMonitor::finishExclusionBatch() {
   if (m_batchFailed) return reject(1);
   if (!m_retiring.isEmpty()) return reject(10);
 
-  // Read both families again, including unchanged bypasses and the endpoint.
-  // Leave notifications queued: a later event still needs normal reconciliation.
-  const auto pending = m_pendingRouteChanges.load(std::memory_order_acquire);
-  PMIB_IPFORWARD_TABLE2 fresh = nullptr;
-  const DWORD status = GetIpForwardTable2(AF_UNSPEC, &fresh);
-  if (status != NO_ERROR) return reject(2, status);
-  auto release = qScopeGuard([&] { FreeMibTable(fresh); });
-  if (!updateInterfaceMetrics(AF_UNSPEC)) return reject(3);
-  const bool bulkIpv4 = m_exclusionRoutes.size() > 256 &&
-                        m_routeHandle && m_routeHandle != INVALID_HANDLE_VALUE;
-  // Every deletion must also be absent from the unfiltered owner snapshot.
-  // This includes short lists and monitors without notification registration.
-  if (!m_batchDeleted.isEmpty()) {
-    for (ULONG i = 0; i < fresh->NumEntries; ++i) {
-      const auto& row = fresh->Table[i];
-      const auto& dest = row.DestinationPrefix;
-      if (dest.Prefix.si_family != AF_INET && dest.Prefix.si_family != AF_INET6) continue;
-      const auto it = m_batchDeleted.constFind(IPAddress(prefixToAddress(&dest), dest.PrefixLength));
-      if (it != m_batchDeleted.cend() && sameExclusionKey(row, it.value())) return reject(4);
+  // Route notifications may arrive after the writes that caused them. Never
+  // guess their origin or consume them here. Retry only an otherwise complete
+  // receipt. A failed API call or a changed route still fails immediately.
+  // A retry must not replay the writes or modify the captured route set.
+  constexpr int maxRetries = 5;
+  const qint64 retryBudgetMs = budget ? budget->phaseMs : 250;
+  QElapsedTimer elapsed;
+  const auto expired = [&] {
+    return elapsed.elapsed() >= retryBudgetMs || (budget && budget->request.hasExpired());
+  };
+  for (int attempt = 0; attempt <= maxRetries; ++attempt) {
+    if (attempt) {
+      if (attempt == 1) elapsed.start();
+      // Rapid snapshots can all land inside the same notification burst.
+      // Back off for at most 2+4+8+16+32 ms of requested sleep per phase.
+      // Do not pump events or re-enter teardown during a transaction.
+      const int delayMs = 2 << (attempt - 1);
+      if (elapsed.elapsed() + delayMs >= retryBudgetMs ||
+          (budget && budget->request.remainingTime() <= delayMs)) break;
+      QThread::msleep(delayMs);
+      if (expired()) break;
     }
+    const auto tagged = m_exclusionChanges.load(std::memory_order_acquire);
+    const auto pending = m_pendingRouteChanges.load(std::memory_order_acquire);
+    PMIB_IPFORWARD_TABLE2 fresh = nullptr;
+    const DWORD status = GetIpForwardTable2(AF_UNSPEC, &fresh);
+    if (status != NO_ERROR) return reject(2, status);
+    auto release = qScopeGuard([&] { FreeMibTable(fresh); });
+    if (attempt && expired()) break;
+    if (!updateInterfaceMetrics(AF_UNSPEC)) return reject(3);
+    const bool bulkIpv4 = m_exclusionRoutes.size() > 256 &&
+                          m_routeHandle && m_routeHandle != INVALID_HANDLE_VALUE;
+    // Every deletion must also be absent from the unfiltered owner snapshot.
+    // This includes short lists and monitors without notification registration.
+    if (!m_batchDeleted.isEmpty()) {
+      for (ULONG i = 0; i < fresh->NumEntries; ++i) {
+        const auto& row = fresh->Table[i];
+        const auto& dest = row.DestinationPrefix;
+        if (dest.Prefix.si_family != AF_INET && dest.Prefix.si_family != AF_INET6) continue;
+        const auto it = m_batchDeleted.constFind(IPAddress(prefixToAddress(&dest), dest.PrefixLength));
+        if (it != m_batchDeleted.cend() && sameExclusionKey(row, it.value())) return reject(4);
+      }
+    }
+    if (bulkIpv4 && !verifyIpv4Snapshot(fresh)) return reject(4);
+    keepPhysicalRows(fresh, m_luid);
+    for (auto* data : std::as_const(m_exclusionRoutes)) {
+      if (attempt && expired()) return reject(9);
+      if (!updateExclusionRoute(data, fresh, true, bulkIpv4)) return reject(5);
+    }
+    for (const auto& row : std::as_const(m_batchDeleted)) {
+      if (attempt && expired()) return reject(9);
+      DWORD receipt;
+      if (!isRouteAbsent(row, &receipt)) return reject(6, receipt);
+    }
+    if (attempt && expired()) break;
+    if (!updateCapturedRoutes(AF_UNSPEC, fresh, attempt != 0)) return reject(7);
+    if (attempt && expired()) break;
+    if (bulkIpv4 && !confirmIpv4Exclusions()) return reject(8);
+    if (attempt && expired()) break;
+    if (pending != m_pendingRouteChanges.load(std::memory_order_acquire)) continue;
+    // On contention require a quiet interval for tagged changes as well.
+    if (attempt && tagged != m_exclusionChanges.load(std::memory_order_acquire)) continue;
+    return true;
   }
-  if (bulkIpv4 && !verifyIpv4Snapshot(fresh)) return reject(4);
-  keepPhysicalRows(fresh, m_luid);
-  for (auto* data : std::as_const(m_exclusionRoutes)) {
-    if (!updateExclusionRoute(data, fresh, true, bulkIpv4)) return reject(5);
-  }
-  for (const auto& row : std::as_const(m_batchDeleted)) {
-    DWORD receipt;
-    if (!isRouteAbsent(row, &receipt)) return reject(6, receipt);
-  }
-  if (!updateCapturedRoutes(AF_UNSPEC, fresh)) return reject(7);
-  if (bulkIpv4 && !confirmIpv4Exclusions()) return reject(8);
-  if (pending != m_pendingRouteChanges.load(std::memory_order_acquire)) return reject(9);
-  return true;
+  return reject(9);
 }
 
 bool WindowsRouteMonitor::addExclusionRoute(const IPAddress& prefix) {

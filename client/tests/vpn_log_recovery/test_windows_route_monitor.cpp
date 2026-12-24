@@ -34,6 +34,12 @@ MIB_IPFORWARD_ROW2 restoreAtFinalRead = {};
 bool noRegistration = false;
 bool includeIpv6 = false;
 WindowsRouteMonitor* notifyOnRead = nullptr;
+int delayedEvents = 0, createCalls = 0;
+bool switchGateway = false;
+bool loseClone = false;
+int slowRead = 0;
+QElapsedTimer burst;
+int burstMs = 0;
 WindowsRouteMonitor* changeGatewayAfterSnapshot = nullptr;
 quint64 physicalLuid = 2;
 DWORD createFailure = NO_ERROR, deleteFailure = NO_ERROR;
@@ -45,6 +51,7 @@ bool same(const MIB_IPFORWARD_ROW2& a, const MIB_IPFORWARD_ROW2& b) {
            memcmp(&a.DestinationPrefix.Prefix, &b.DestinationPrefix.Prefix, sizeof(SOCKADDR_INET)) == 0;
 }
 DWORD create(const MIB_IPFORWARD_ROW2* row) {
+    ++createCalls;
     if (createFailure != NO_ERROR) return createFailure;
     for (const auto& existing : rows) if (same(*row, existing)) return ERROR_OBJECT_ALREADY_EXISTS;
     if (!loseCreatedRow) rows.append(*row);
@@ -108,11 +115,31 @@ DWORD table(ADDRESS_FAMILY family, PMIB_IPFORWARD_TABLE2* result) {
         race = Race::None;
     }
     ++tableReads;
+    if (slowRead < 0 && tableReads==3) {
+        QThread::msleep(-slowRead);
+        slowRead = 0;
+    }
     if (mode >= 0) for (auto& r : rows) r.InterfaceIndex = 17;
     *result = static_cast<PMIB_IPFORWARD_TABLE2>(calloc(1, sizeof(MIB_IPFORWARD_TABLE2) + rows.size() * sizeof(MIB_IPFORWARD_ROW2)));
     for (const auto& row : std::as_const(rows)) {
         if (family == AF_UNSPEC || family == row.DestinationPrefix.Prefix.si_family)
             (*result)->Table[(*result)->NumEntries++] = row;
+    }
+    if (family == AF_UNSPEC && (delayedEvents > 0 ||
+            (burstMs && burst.elapsed() < burstMs))) {
+        if (delayedEvents > 0) --delayedEvents;
+        if (slowRead > 0) {
+            QThread::msleep(slowRead);
+            slowRead = 0;
+        }
+        if (loseClone) {
+            rows.removeLast();
+            loseClone = false;
+        }
+        if (switchGateway)
+            rows.first().NextHop.Ipv4.sin_addr.s_addr = htonl(0xc0a80102);
+        auto row = rows.first();
+        callback(context, &row, MibParameterNotification);
     }
     if (race == Race::LoseAfterPhysical && family == AF_UNSPEC) {
         rows.removeLast(); // No callback yet. The later IPv4 read must still reject.
@@ -165,6 +192,10 @@ void reset() {
     threadIds.clear();
     snapshotThread = nullptr;
     tableReads = metricReads = receipts = 0;
+    delayedEvents = createCalls = 0;
+    switchGateway = false;
+    loseClone = false;
+    burstMs = slowRead = 0;
     race = Race::None;
     noRegistration = false;
     includeIpv6 = false;
@@ -889,6 +920,152 @@ private slots:
         }
         QCOMPARE(rows.size(), 1);
     }
+    void readbackClassification() {
+        using Budget = WindowsRouteMonitor::ReadbackBudget;
+        QStringList left, right;
+        for (int j=0;j<128;++j) {
+            left << QString::number(j);
+            right << QString::number(j+128);
+        }
+        QCOMPARE(Budget(left,right).phaseMs,250);
+        left << QStringLiteral("300");
+        QCOMPARE(Budget(left,right).phaseMs,2000);
+        left += right;
+        QCOMPARE(Budget(left,left).phaseMs,2000);
+        QCOMPARE(Budget(left,{}).phaseMs,2000);
+        QCOMPARE(Budget({},left).phaseMs,2000);
+        QCOMPARE(Budget(right,right).phaseMs,250);
+    }
+    void readbackClone_data() {
+        QTest::addColumn<bool>("lost");
+        QTest::newRow("stable") << false;
+        QTest::newRow("missing") << true;
+    }
+    void readbackClone() {
+        using namespace RouteApi;
+        WindowsRouteMonitor monitor(9, nullptr);
+        rows.append(capturedSourceRoute());
+        QVERIFY(monitor.setDetaultRouteCapture(true));
+        QVERIFY(monitor.beginExclusionBatch());
+        QVERIFY(monitor.finishExclusionBatch());
+        QVERIFY(monitor.beginExclusionBatch());
+        QFETCH(bool, lost);
+        QCOMPARE(rows.last().InterfaceLuid.Value,9);
+        loseClone=lost;
+        delayedEvents=1;
+        const int oldWrites = createCalls+deleteCalls;
+        QCOMPARE(monitor.finishExclusionBatch(),!lost);
+        QCOMPARE(createCalls+deleteCalls,oldWrites);
+        QCOMPARE(countRoute(9,0x0a1f0001),int(!lost));
+    }
+    void readbackBurst_data() {
+        QTest::addColumn<int>("count");
+        QTest::addColumn<int>("scenario");
+        QTest::newRow("small-40ms") << 3 << 0;
+        QTest::newRow("large-40ms") << 3540 << 0;
+        QTest::newRow("large-slow-first") << 3540 << 1;
+        QTest::newRow("expired-request") << 3 << 2;
+        QTest::newRow("large-continuous") << 3540 << 3;
+        QTest::newRow("retry-crosses-phase-limit") << 3 << 4;
+        QTest::newRow("steady-large") << 3540 << 5;
+    }
+    void readbackBurst() {
+        using namespace RouteApi;
+        QFETCH(int,count);
+        QFETCH(int,scenario);
+        WindowsRouteMonitor monitor(9,nullptr);
+        QStringList routes;
+        for (int i=0; i<count; ++i) routes << QHostAddress(0x0a1f0001u+i*2).toString();
+        WindowsRouteMonitor::ReadbackBudget budget({},routes);
+        QVERIFY(monitor.beginExclusionBatch());
+        for (const auto& ip:routes) QVERIFY(monitor.addExclusionRoute(IPAddress(ip)));
+        if (scenario==1) { slowRead=550; delayedEvents=1; }
+        if (scenario==2) { budget.request=QDeadlineTimer(0); delayedEvents=1; }
+        if (scenario==4) { slowRead=-280; delayedEvents=1; }
+        if (scenario==0 || scenario==3) {
+            burstMs=scenario==0 ? 40 : 10000;
+            burst.start();
+        }
+        QElapsedTimer clock;
+        clock.start();
+        const bool ok=monitor.finishExclusionBatch(&budget);
+        qInfo()<<"window"<<count<<clock.elapsed()<<"ms, reads"<<tableReads<<"result"<<ok;
+        burstMs=0;
+        QCOMPARE(ok,scenario<2 || scenario==5);
+        QCOMPARE(createCalls,count);
+        QCOMPARE(deleteCalls,0);
+        if (scenario==2) QCOMPARE(tableReads,2);
+        if (scenario==4) QCOMPARE(tableReads,3);
+        if (scenario==5) QCOMPARE(tableReads,3);
+        QVERIFY(tableReads<=13);
+    }
+    void finishEpoch_data() {
+        QTest::addColumn<int>("scenario");
+        QTest::newRow("delayed-apply") << 0;
+        QTest::newRow("delayed-undo") << 1;
+        QTest::newRow("gateway-changed") << 2;
+        QTest::newRow("sustained-churn") << 3;
+        QTest::newRow("delayed-both-phases") << 4;
+    }
+    void finishEpoch() {
+        using namespace amnezia::exclusionPolicy;
+        using namespace RouteApi;
+        QFETCH(int, scenario);
+        QStringList before, after;
+        for (quint32 i=0; i<1262; ++i) {
+            after.append(QHostAddress(0x0a1f0001u + i*2).toString());
+            if (i<2) before.append(after.last());
+        }
+        WindowsRouteMonitor monitor(9, nullptr);
+        const auto add = [&](const QString& ip) { return monitor.addExclusionRoute(IPAddress(ip)); };
+        const auto remove = [&](const QString& ip) { return monitor.deleteExclusionRoute(IPAddress(ip)); };
+        QVERIFY(monitor.beginExclusionBatch());
+        QVERIFY(add(QStringLiteral("10.32.0.1")));
+        for (const auto& ip : before) QVERIFY(add(ip));
+        QVERIFY(monitor.finishExclusionBatch());
+        int phase = 0;
+        bool repeatedWrite = false;
+        const auto batch = [&](auto write) {
+            if (!monitor.beginExclusionBatch() || !write()) return false;
+            ++phase;
+            if (scenario==3) delayedEvents=1000;
+            else if (scenario==2 && phase==1) { switchGateway=true; delayedEvents=1; }
+            else if (scenario==4 || (scenario==1 ? phase==2 : phase==1)) delayedEvents=2;
+            const int writes = createCalls+deleteCalls;
+            const bool ok = monitor.finishExclusionBatch();
+            repeatedWrite |= writes!=createCalls+deleteCalls;
+            delayedEvents=0;
+            return ok;
+        };
+        QList<int> permits;
+        const auto firewall = [&](const QStringList& addresses) {
+            permits.append(int(addresses.size()));
+            return !(addresses.size()==1262 && (scenario==1 || scenario==4));
+        };
+        const auto result=replace(before,after,firewall,add,remove,batch);
+        qInfo() << "readback" << int(result) << "phases" << phase << "tables" << tableReads
+                << "created" << createCalls << "deleted" << deleteCalls << "permits" << permits;
+        QVERIFY(!repeatedWrite);
+        QCOMPARE(createCalls,1263);
+        QVERIFY(tableReads<=40);
+        if (scenario==0) {
+            QCOMPARE(result,Updated);
+            QCOMPARE(phase,1);
+            QCOMPARE(permits,QList<int>({2,1262}));
+            QCOMPARE(deleteCalls,0);
+        } else {
+            QCOMPARE(phase,2);
+            QCOMPARE(deleteCalls,1260);
+            if (scenario==1 || scenario==4) {
+                QCOMPARE(result,RolledBack);
+                QCOMPARE(permits,QList<int>({2,1262,2,2}));
+            } else {
+                QCOMPARE(result,Uncertain);
+                QCOMPARE(permits,QList<int>({2,2}));
+            }
+        }
+        QCOMPARE(rows.size(),scenario==0 ? 1264 : 4);
+    }
     void fullDnsDelta_data() {
         QTest::addColumn<bool>("killSwitch");
         QTest::newRow("routes-only") << false;
@@ -994,7 +1171,7 @@ private slots:
         case 6: rows.last().DestinationPrefix.PrefixLength = 31; break;
         case 7: ++rows.last().InterfaceLuid.Value; break;
         case 8: rows.last().NextHop.Ipv4.sin_addr.s_addr = htonl(0xc0a80102); break;
-        case 9: race = Race::PhysicalEvent; break;
+        case 9: race = Race::PhysicalEvent; changeGatewayAfterSnapshot = &monitor; break;
         case 10: race = Race::LoseAfterPhysical; break;
         case 11: race = Race::LoseDuringFinal; break;
         case 12: rows.last().DestinationPrefix.Prefix.si_family = AF_INET6; break;
@@ -1151,13 +1328,15 @@ private slots:
         QVERIFY(monitor.finishExclusionBatch());
         QCOMPARE(RouteApi::countRoute(9, 0x0a1f0001), 1);
     }
-    void notificationWhileVerifyingRejectsAndStillReconciles() {
+    void notificationWhileVerifyingRechecksAndStillReconciles() {
         WindowsRouteMonitor monitor(9, nullptr);
         const IPAddress first("10.31.0.1");
         QVERIFY(monitor.beginExclusionBatch());
         QVERIFY(monitor.addExclusionRoute(first));
         RouteApi::notifyOnRead = &monitor;
-        QVERIFY(!monitor.finishExclusionBatch());
+        const int start = RouteApi::tableReads;
+        QVERIFY(monitor.finishExclusionBatch());
+        QVERIFY(RouteApi::tableReads >= start+2);
         RouteApi::rows.first().InterfaceLuid.Value = RouteApi::physicalLuid = 3;
         QTRY_COMPARE_WITH_TIMEOUT(RouteApi::countRoute(3, 0x0a1f0001), 1, 1500);
         QCOMPARE(RouteApi::countRoute(2, 0x0a1f0001), 0);

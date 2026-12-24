@@ -105,7 +105,7 @@ class WindowsErrorAndRouteContracts(unittest.TestCase):
 
     def test_captured_route_cleanup_retains_failed_deletions(self) -> None:
         body = self.route_monitor_body(
-            "bool WindowsRouteMonitor::updateCapturedRoutes(int family, void* ptable)"
+            "bool WindowsRouteMonitor::updateCapturedRoutes(int family, void* ptable, bool verifyOnly)"
         )
         deletion = body[body.index("DeleteIpForwardEntry2(data)"):]
         for guard in ("if(!isSuccessfulRouteDelete(result))", "if(!isRouteAbsent(*data))"):
