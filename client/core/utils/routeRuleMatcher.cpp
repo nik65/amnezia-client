@@ -195,6 +195,39 @@ bool isStoredRouteSeparator(QChar character)
             || character.isSpace();
 }
 
+// Local settings keep resolved domains as lists. Preserve one extra code
+// unit so the existing bounded scanner can reject a cut token and report it.
+QVariant localStoredValue(const QVariant &value)
+{
+    const int type = value.metaType().id();
+    if (type == QMetaType::QString) return value;
+    if (type != QMetaType::QStringList && type != QMetaType::QVariantList)
+        return {};
+
+    constexpr qsizetype cap = maximumRawStoredValueLength + 1;
+    QString prefix;
+    bool first = true;
+    const auto append = [&](const QString &entry) {
+        if (!first) prefix.append(QLatin1Char(','));
+        first = false;
+        prefix.append(entry.left(cap - prefix.size()));
+        return prefix.size() == cap;
+    };
+    if (type == QMetaType::QStringList) {
+        const auto entries = value.toStringList();
+        for (const auto &entry : entries)
+            if (append(entry)) break;
+    } else {
+        const auto entries = value.toList();
+        for (const auto &entry : entries) {
+            // Count even empty or unsupported slots towards the work bound.
+            if (append(entry.metaType().id() == QMetaType::QString
+                       ? entry.toString() : QString())) break;
+        }
+    }
+    return prefix;
+}
+
 QStringList storedRouteTokens(const QVariant &value, bool *coverageComplete)
 {
     const QString rawValue = value.toString();
@@ -424,18 +457,23 @@ void inspectRules(const QVariantMap &rules, const QString &source,
         }
 
         int prefixLength = -1;
-        const bool keyIsRuntimeRoute = isIpv4HostOrCidr(rawRule);
+        // VpnConnection consumes only the key for a local dotted-quad IPv4
+        // host or CIDR. An imported ips array cannot add routes to that key.
+        const bool keyIsRuntimeRoute = (trustedManaged || rawRule.count(QLatin1Char('.')) == 3)
+                && isIpv4HostOrCidr(rawRule);
+        const QVariant storedValue = trustedManaged ? it.value()
+                : keyIsRuntimeRoute ? QVariant() : localStoredValue(it.value());
         const bool keyMatched = keyIsRuntimeRoute
                 && addressMatchesRoute(address, rawRule, &prefixLength);
         if (keyMatched) {
             if ((trustedManaged && isCanonicalRuntimeIpv4Route(rawRule))
                 || (!trustedManaged && isRoutableClientRoute(rawRule))) {
                 considerMatch(result.accepted, source, privacySafeRule(rawRule),
-                              it.key(), it.value(),
+                              it.key(), storedValue,
                               QStringLiteral("address"), addressScoreBase + prefixLength);
             } else {
                 considerMatch(result.rejected, source, privacySafeRule(rawRule),
-                              it.key(), it.value(),
+                              it.key(), storedValue,
                               QStringLiteral("address"), addressScoreBase + prefixLength,
                               rejectionReason);
             }
@@ -446,7 +484,7 @@ void inspectRules(const QVariantMap &rules, const QString &source,
             if (!domainRule.isEmpty() && host == domainRule
                 && domainMatchPolicy == DomainMatchPolicy::PolicyOnly) {
                 considerMatch(result.accepted, source, domainRule,
-                              it.key(), it.value(), QStringLiteral("domain"),
+                              it.key(), storedValue, QStringLiteral("domain"),
                               domainScoreBase + domainRule.size());
             } else if (address.protocol() == QAbstractSocket::IPv4Protocol
                        && !domainRule.isEmpty() && host == domainRule) {
@@ -454,12 +492,12 @@ void inspectRules(const QVariantMap &rules, const QString &source,
                 if ((trustedManaged && isCanonicalRuntimeIpv4Route(hostRoute))
                     || (!trustedManaged && isRoutableClientRoute(hostRoute))) {
                     considerMatch(result.accepted, source, domainRule,
-                                  it.key(), it.value(),
+                                  it.key(), storedValue,
                                   QStringLiteral("domain"),
                                   domainScoreBase + domainRule.size());
                 } else {
                     considerMatch(result.rejected, source, domainRule,
-                                  it.key(), it.value(),
+                                  it.key(), storedValue,
                                   QStringLiteral("domain"),
                                   domainScoreBase + domainRule.size(), rejectionReason);
                 }
@@ -468,7 +506,7 @@ void inspectRules(const QVariantMap &rules, const QString &source,
 
         bool storedValueComplete = true;
         const QStringList storedRoutes = storedRouteTokens(
-                it.value(), &storedValueComplete);
+                storedValue, &storedValueComplete);
         if (!storedValueComplete) {
             result.coverageComplete = false;
             result.storedValuesTruncated = true;
@@ -480,12 +518,12 @@ void inspectRules(const QVariantMap &rules, const QString &source,
             if ((trustedManaged && isCanonicalRuntimeIpv4Route(storedRoute))
                 || (!trustedManaged && isRoutableClientRoute(storedRoute))) {
                 considerMatch(result.accepted, source, privacySafeRule(rawRule),
-                              it.key(), it.value(),
+                              it.key(), storedValue,
                               QStringLiteral("resolvedAddress"),
                               resolvedAddressScoreBase + prefixLength);
             } else {
                 considerMatch(result.rejected, source, privacySafeRule(rawRule),
-                              it.key(), it.value(),
+                              it.key(), storedValue,
                               QStringLiteral("resolvedAddress"),
                               resolvedAddressScoreBase + prefixLength, rejectionReason);
             }

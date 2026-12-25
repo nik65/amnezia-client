@@ -22,6 +22,38 @@ class SemanticContextTests : public QObject {
         worker.m_authoritativeManagedRouteLocalSites = before();
     }
 private slots:
+    void storedLocalAddressesSurviveWithIndependentNeighbour() {
+        const QString first = QStringLiteral("10.31.0.10");
+        const QString second = QStringLiteral("10.31.0.11");
+        const QString neighbour = QStringLiteral("10.31.0.12");
+        const QStringList expected { first, second, neighbour };
+        const auto check = [&](const QVariant& stored) {
+            const QVariantMap sites { {QStringLiteral("local.fixture"), stored},
+                                      {neighbour, QStringList{}} };
+            QCOMPARE(actualLocalRoutes(sites), expected);
+        };
+        check(QStringList{first, second});
+        check(QVariantList{first, second});
+        check(first + QStringLiteral("; ") + second);
+        check(QVariantList{first, second, first, QByteArray("10.31.0.14"),
+                           QStringList{QStringLiteral("10.31.0.15")}, QStringLiteral("invalid")});
+    }
+    void storedLocalAddressesRespectProtectedHostsAndManagedOwnership() {
+        VpnConnection worker;
+        const QString first = QStringLiteral("10.31.0.10");
+        const QString protectedHost = QStringLiteral("10.31.0.11");
+        const QString managed = QStringLiteral("10.31.0.12");
+        const QVariantMap sites { {QStringLiteral("local.fixture"), QStringList{first, protectedHost}} };
+        QStringList routes;
+        appendSplitTunnelSiteRoutes(routes, sites, SplitTunnelRouteSource::Client);
+        QCOMPARE(splitRoutesKeepingHostsInVpn(routes, {protectedHost}), QStringList{first});
+        bool valid = false;
+        const auto owned = worker.normalizedManagedRoutesForRuntime(
+            RouteMode::VpnAllExceptSites, {first, protectedHost, managed}, sites, {protectedHost}, &valid);
+        QVERIFY(valid);
+        QCOMPARE(owned, QStringList{managed});
+    }
+
     void identical1263RulesRemainNoop() {
         VpnConnection worker; initialize(worker);
         worker.reconcile(rules(), before(), 1, rules());

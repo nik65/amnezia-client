@@ -78,14 +78,34 @@ enum class SplitTunnelRouteSource {
 
 bool isRoutableSplitTunnelRoute(const QString &route);
 
-QStringList splitTunnelStoredIps(const QString &value)
+QStringList splitTunnelStoredIps(const QVariant &value)
 {
+    // The settings repository stores resolved user sites as a list. Older
+    // profiles may store the same addresses in one delimited string.
     QStringList ips;
-    const QStringList tokens = value.split(QRegularExpression("[,;\\s]+"), Qt::SkipEmptyParts);
-    for (const QString &token : tokens) {
-        const QString ip = token.trimmed();
-        if (NetworkUtilities::checkIpSubnetFormat(ip) && !ips.contains(ip)) {
-            ips.append(ip);
+    const QRegularExpression separators("[,;\\s]+");
+    const auto append = [&](const QString &text) {
+        const QStringList tokens = text.split(separators, Qt::SkipEmptyParts);
+        for (const QString &token : tokens) {
+            const QString ip = token.trimmed();
+            if (NetworkUtilities::checkIpSubnetFormat(ip) && !ips.contains(ip)) {
+                ips.append(ip);
+            }
+        }
+    };
+    if (value.metaType().id() == QMetaType::QString) {
+        append(value.toString());
+    } else if (value.metaType().id() == QMetaType::QStringList) {
+        const auto entries = value.toStringList();
+        for (const auto &entry : entries) {
+            append(entry);
+        }
+    } else if (value.metaType().id() == QMetaType::QVariantList) {
+        const auto entries = value.toList();
+        for (const auto &entry : entries) {
+            if (entry.metaType().id() == QMetaType::QString) {
+                append(entry.toString());
+            }
         }
     }
     return ips;
@@ -121,7 +141,7 @@ void appendSplitTunnelSiteRoutes(QStringList &routes, const QVariantMap &siteMap
         if (NetworkUtilities::checkIpSubnetFormat(i.key())) {
             appendSplitTunnelRoute(routes, i.key(), source);
         } else {
-            appendSplitTunnelRoutes(routes, splitTunnelStoredIps(i.value().toString()), source);
+            appendSplitTunnelRoutes(routes, splitTunnelStoredIps(i.value()), source);
         }
     }
 }
@@ -1332,7 +1352,7 @@ void VpnConnection::addSitesRoutes(const QString &gw, amnezia::RouteMode mode)
         if (NetworkUtilities::checkIpSubnetFormat(i.key())) {
             appendSplitTunnelRoute(ips, i.key(), SplitTunnelRouteSource::Client);
         } else {
-            appendSplitTunnelRoutes(ips, splitTunnelStoredIps(i.value().toString()), SplitTunnelRouteSource::Client);
+            appendSplitTunnelRoutes(ips, splitTunnelStoredIps(i.value()), SplitTunnelRouteSource::Client);
             clientSites.append(i.key());
         }
     }

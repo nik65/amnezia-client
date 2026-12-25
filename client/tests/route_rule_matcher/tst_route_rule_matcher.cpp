@@ -33,6 +33,9 @@ private slots:
     void scansAllCidrsAndChoosesMoreSpecific();
     void managedMoreSpecificBeatsLocal();
     void localWinsEqualScoreTie();
+    void storedLocalAddressLists();
+    void storedLocalListLimits();
+    void numericLocalKeysDoNotInstallStoredAddresses();
     void storedRouteSpecificityWins();
     void keyCidrScoreBeatsStoredCidr();
     void domainScoreBeatsAddressAndStoredRoutes();
@@ -183,6 +186,77 @@ void RouteRuleMatcherTest::managedMoreSpecificBeatsLocal()
     QVERIFY(result.accepted.matched);
     QCOMPARE(result.accepted.source, QStringLiteral("managed"));
     QCOMPARE(result.accepted.rule, QStringLiteral("93.184.216.0/24"));
+}
+
+void RouteRuleMatcherTest::storedLocalAddressLists()
+{
+    const QString key = QStringLiteral("saved.test");
+    const QString host = QStringLiteral("different.test");
+    const QStringList addresses { QStringLiteral("8.8.8.8"), QStringLiteral("9.9.9.9") };
+    for (const QVariant &value : QVariantList { addresses,
+             QVariantList { addresses.first(), addresses.last() }, addresses.join(';') }) {
+        const QVariantMap local { { key, value } };
+        for (const auto &ip : addresses) {
+            const auto result = routeRuleMatcher::matchRules(local, {}, host, QHostAddress(ip));
+            QVERIFY(result.accepted.matched);
+            QCOMPARE(result.accepted.matchType, QStringLiteral("resolvedAddress"));
+            QCOMPARE(result.accepted.source, QStringLiteral("local"));
+            QVERIFY(result.coverageComplete);
+        }
+        QVERIFY(!routeRuleMatcher::matchRules(local, {}, host, address("1.1.1.1")).accepted.matched);
+    }
+    const QVariantMap managed { { key, addresses } };
+    QVERIFY(!routeRuleMatcher::matchRules({}, managed, host, address("9.9.9.9")).accepted.matched);
+    const QVariantMap mixed { { key, QVariantList { QByteArray("8.8.8.8"), 42, addresses,
+            QStringLiteral("10.0.0.0/8; 9.9.9.9") } } };
+    QVERIFY(!routeRuleMatcher::matchRules(mixed, {}, host, address("8.8.8.8")).accepted.matched);
+    QVERIFY(routeRuleMatcher::matchRules(mixed, {}, host, address("9.9.9.9")).accepted.matched);
+    const auto unsafe = routeRuleMatcher::matchRules(mixed, {}, host, address("10.1.2.3"));
+    QVERIFY(unsafe.rejected.matched && !unsafe.accepted.matched);
+}
+
+void RouteRuleMatcherTest::numericLocalKeysDoNotInstallStoredAddresses()
+{
+    const QString host = QStringLiteral("different.test");
+    const QStringList saved { QStringLiteral("8.8.8.8"), QStringLiteral("9.9.9.9") };
+    for (const auto &key : QStringList { QStringLiteral("1.1.1.1"), QStringLiteral("1.1.1.0/24") }) {
+        const QVariantMap local { { key, saved } };
+        const auto direct = routeRuleMatcher::matchRules(local, {}, host, address("1.1.1.1"));
+        QVERIFY(direct.accepted.matched);
+        QCOMPARE(direct.accepted.matchType, QStringLiteral("address"));
+        for (const auto &ip : saved) {
+            const auto other = routeRuleMatcher::matchRules(local, {}, host, QHostAddress(ip));
+            QVERIFY(!other.accepted.matched && !other.rejected.matched);
+            QVERIFY(other.coverageComplete);
+        }
+        const QVariantMap scalar { { key, saved.join(',') } };
+        QVERIFY(!routeRuleMatcher::matchRules(scalar, {}, host, address("9.9.9.9")).accepted.matched);
+        QVERIFY(routeRuleMatcher::matchRules({}, scalar, host, address("9.9.9.9")).accepted.matched);
+    }
+    const QVariantMap domain { { QStringLiteral("saved.test"), saved } };
+    QVERIFY(routeRuleMatcher::matchRules(domain, {}, host, address("9.9.9.9")).accepted.matched);
+}
+
+void RouteRuleMatcherTest::storedLocalListLimits()
+{
+    const auto match = [](const QStringList &items) {
+        return routeRuleMatcher::matchRules({ { QStringLiteral("saved.test"), items } },
+                {}, QStringLiteral("different.test"), address("9.9.9.9"));
+    };
+    QStringList items;
+    for (int i = 1; i <= routeRuleMatcher::maximumStoredRoutesPerRule; ++i)
+        items.append(QStringLiteral("8.8.8.%1").arg(i));
+    items.append(QStringLiteral("9.9.9.9"));
+    const auto many = match(items);
+    QVERIFY(!many.accepted.matched && many.storedValuesTruncated && !many.coverageComplete);
+    const auto exact = match({ QString(routeRuleMatcher::maximumRawStoredValueLength - 8, ' '),
+                               QStringLiteral("9.9.9.9") });
+    QVERIFY(exact.accepted.matched && exact.coverageComplete);
+    QVERIFY(exact.accepted.matchedValueTruncated);
+    QCOMPARE(exact.accepted.matchedValue.size(), routeRuleMatcher::maximumMatchedValueLength);
+    const auto cut = match({ QString(routeRuleMatcher::maximumRawStoredValueLength - 8, ' '),
+                             QStringLiteral("9.9.9.90") });
+    QVERIFY(!cut.accepted.matched && cut.storedValuesTruncated && !cut.coverageComplete);
 }
 
 void RouteRuleMatcherTest::localWinsEqualScoreTie()
