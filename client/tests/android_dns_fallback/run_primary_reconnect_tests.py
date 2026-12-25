@@ -8,13 +8,19 @@ def body(marker):
  while depth:depth+=(text[end]=='{')-(text[end]=='}');end+=1
  return text[start+1:end-1]
 reconnect=body('override fun reconnectVpn(')
-start=text.index('primaryState.collect { current ->')+len('primaryState.collect { current ->');end=start;depth=1
-while depth:depth+=(text[end]=='{')-(text[end]=='}');end+=1
-collector=text[start:end-1]
+if 'private fun observePrimary(' in text:
+ relay=text[text.index('    private fun detachPrimaryLocked('):text.index('    override fun internalInit()')]
+ watch="""workers=scope;observePrimary(scope,ticket,primaryGeneration,ProtocolState.CONNECTING)
+ return requireNotNull(primaryObserver)"""
+else:
+ relay=''
+ watch='return scope.launch(start=CoroutineStart.UNDISPATCHED){val ownedTicket=1L;'+text[text.index('primaryState.collect { current ->'):text.index('        }\n        monitor = scope.launch')].strip()+'}'
+retire=text[text.index('if (!dnsStarted) ',text.index('stage = "publish_replacement"')):text.index('nativeReplacementStarted = true',text.index('stage = "publish_replacement"'))]
 fixture=r"""
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.amnezia.vpn.protocol.ProtocolState
+class VpnStartException(s:String):Exception(s)
 class VpnService {class Builder}
 class Policy {var live=true;fun current(ticket:Long)=live}
 class Primary(val observed:MutableStateFlow<ProtocolState>) {
@@ -22,9 +28,21 @@ class Primary(val observed:MutableStateFlow<ProtocolState>) {
  fun reconnectVpn(builder:VpnService.Builder,protect:(Int)->Boolean){calls++;if(fail)throw IllegalStateException("controlled failure");hook?.invoke();if(!deferred)observed.value=ProtocolState.CONNECTED}
 }
 class Fixture {
- val primaryState=MutableStateFlow(ProtocolState.CONNECTED);val state=MutableStateFlow(ProtocolState.CONNECTED)
+ val primaryState=MutableStateFlow(ProtocolState.CONNECTED);val state=MutableStateFlow(ProtocolState.CONNECTING)
  val primary=Primary(primaryState);val policy=Policy();val ticket=1L;var primaryRetired=false;var dnsStarted=false;var reason="primary"
- fun watch(scope:CoroutineScope)=scope.launch(start=CoroutineStart.UNDISPATCHED){val ownedTicket=1L;primaryState.collect {current -> @@COLLECTOR@@}}
+ private val lifecycle=Any()
+ private var workers:CoroutineScope?=null
+ private var primaryReconnectInFlight=false
+ private var primaryGeneration=0L
+ private var primaryObserver:Job?=null
+ @@RELAY@@
+ fun retire() {
+  val ownedTicket=ticket
+  @@RETIRE@@
+ }
+ fun busy()=primaryReconnectInFlight
+ fun lockHeld()=Thread.holdsLock(lifecycle)
+ fun watch(scope:CoroutineScope):Job { @@WATCH@@ }
  fun reconnectVpn(vpnBuilder:VpnService.Builder,protect:(Int)->Boolean){@@RECONNECT@@}
 }
 fun main()=runBlocking {
@@ -63,10 +81,66 @@ fun main()=runBlocking {
   expect(retired.state.value==ProtocolState.RECONNECTING,"owner retired during native delegate cannot publish connected")
   j.cancel()
  }
+ // Complete after reconnect returns but before the previous collector can resume.
+ val paused=CoroutineScope(coroutineContext+SupervisorJob())
+ val late=Fixture();val first=late.watch(paused);late.primary.deferred=true
+ expect(late.state.value==ProtocolState.CONNECTED,"initial primary replay")
+ repeat(3) {
+  late.state.value=ProtocolState.RECONNECTING
+  late.reconnectVpn(VpnService.Builder()){true}
+  expect(late.state.value==ProtocolState.RECONNECTING,"must still await handshake")
+  late.primaryState.value=ProtocolState.CONNECTED;yield()
+  expect(late.state.value==ProtocolState.CONNECTED,"completion between reread and collector resume lost")
+  expect(!first.isActive&&paused.coroutineContext[Job]!!.children.count{it.isActive}==1,"one active primary observer")
+ }
+ late.state.value=ProtocolState.RECONNECTING;late.reconnectVpn(VpnService.Builder()){true}
+ late.primaryState.value=ProtocolState.UNKNOWN;yield()
+ expect(late.state.value==ProtocolState.UNKNOWN,"unreadable handshake is not healthy")
+ late.primaryState.value=ProtocolState.CONNECTED;yield()
+ expect(late.state.value==ProtocolState.CONNECTED,"fresh completion after retry")
+ for(terminal in listOf(ProtocolState.DISCONNECTING,ProtocolState.DISCONNECTED,ProtocolState.UNKNOWN)){
+  val stopped=Fixture();stopped.watch(paused);stopped.primary.deferred=true
+  stopped.state.value=ProtocolState.RECONNECTING;stopped.reconnectVpn(VpnService.Builder()){true}
+  stopped.state.value=terminal;stopped.primaryState.value=ProtocolState.CONNECTED;yield()
+  expect(stopped.state.value==terminal,"queued positive overwrote service $terminal")
+  val immediate=Fixture();immediate.watch(paused);immediate.state.value=ProtocolState.RECONNECTING
+  immediate.primary.hook={ immediate.state.value=terminal }
+  immediate.reconnectVpn(VpnService.Builder()){true};yield()
+  expect(immediate.state.value==terminal,"fast positive overwrote service $terminal")
+ }
+ val changed=Fixture();changed.watch(paused);changed.primary.deferred=true
+ changed.state.value=ProtocolState.RECONNECTING;changed.reconnectVpn(VpnService.Builder()){true}
+ changed.primaryState.value=ProtocolState.CONNECTED;changed.primaryRetired=true;yield()
+ expect(changed.state.value==ProtocolState.RECONNECTING,"pending primary cannot overtake DNS retirement")
+ val cancelled=Fixture();cancelled.watch(paused);cancelled.primary.deferred=true
+ cancelled.state.value=ProtocolState.RECONNECTING;cancelled.reconnectVpn(VpnService.Builder()){true}
+ cancelled.primaryState.value=ProtocolState.CONNECTED;paused.cancel();yield()
+ expect(cancelled.state.value==ProtocolState.RECONNECTING,"cancelled scope cannot publish")
+ val competing=Fixture();competing.watch(scope);competing.state.value=ProtocolState.RECONNECTING
+ competing.primary.hook={
+  expect(!competing.lockHeld(),"no native call under lifecycle")
+  val error=runCatching { competing.retire() }.exceptionOrNull()
+  expect(error is VpnStartException&&error.message=="primary_reconnect_pending"&&!competing.primaryRetired,"retirement crossed pending primary reconnect")
+  competing.reconnectVpn(VpnService.Builder()){true}
+ }
+ competing.reconnectVpn(VpnService.Builder()){true}
+ expect(!competing.busy()&&competing.primary.calls==1,"one admission, released on completion")
+ competing.retire()
+ competing.state.value=ProtocolState.RECONNECTING
+ competing.reconnectVpn(VpnService.Builder()){true}
+ expect(competing.primaryRetired&&competing.primary.calls==1,"retired primary cannot reopen")
+ for(cancel in listOf(false,true)){
+  val broken=Fixture();broken.watch(scope);broken.state.value=ProtocolState.RECONNECTING
+  broken.primary.hook={if(cancel)throw CancellationException("test") else error("test")}
+  val err=runCatching{broken.reconnectVpn(VpnService.Builder()){true}}.exceptionOrNull()
+  expect(err!=null&&((err is CancellationException)==cancel)&&!broken.busy(),"exception or cancellation releases admission")
+  broken.retire()
+  expect(broken.primaryRetired,"subsequent handover admitted")
+ }
  listOf(h,d,f,n,s).forEach{it.cancel()};scope.cancel()
  println("actual-primary-reconnect checks=$checks PASS")
 }
-""".replace('@@COLLECTOR@@',collector).replace('@@RECONNECT@@',reconnect)
+""".replace('@@RETIRE@@',retire).replace('@@RELAY@@',relay).replace('@@WATCH@@',watch).replace('@@RECONNECT@@',reconnect)
 (a.output/'PrimaryReconnect.kt').write_text(fixture,encoding='utf8')
 cache=Path.home()/'.gradle/caches/modules-2/files-2.1'
 def jar(group,name,version):

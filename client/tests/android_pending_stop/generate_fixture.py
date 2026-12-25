@@ -115,7 +115,7 @@ private class Probe {fun disconnect(){}}
 private class Policy {fun stop(){}}
 private class DnsOwner {fun retire(){}}
 private class DnsFallbackProtocol(val primary:Protocol=WireguardFixture()):Protocol(){
- val lifecycle=Any();var identity:NativeSessionIdentity?=null;var active=false;var dnsStarted=false;var primaryRetired=false
+ val lifecycle=Any();var identity:NativeSessionIdentity?=null;var active=false;var dnsStarted=false;var primaryRetired=false;var primaryReconnectInFlight=false
  var transport:Transport?=null;var pendingTransport:Transport?=null;val ownedTransports=mutableListOf<Transport>()
  var monitor:Job?=null;var workers:CoroutineScope?=null;var originalConfig:JSONObject?=null;var primaryProbe:Probe?=null;var cleanupConfirmed=false
  val policy=Policy();val dnsOwner=DnsOwner();val state=MutableStateFlow(State.UNKNOWN);var reason=""

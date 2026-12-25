@@ -15,6 +15,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -48,6 +49,9 @@ internal class DnsFallbackProtocol(
     private val ownedTransports = java.util.concurrent.ConcurrentHashMap.newKeySet<DnsFallbackTransport>()
     private var workers: CoroutineScope? = null
     private var monitor: Job? = null
+    @Volatile private var primaryReconnectInFlight = false
+    private var primaryGeneration = 0L
+    private var primaryObserver: Job? = null
     @Volatile private var ticket = 0L
     @Volatile private var active = false
     @Volatile private var transport: DnsFallbackTransport? = null
@@ -76,6 +80,7 @@ internal class DnsFallbackProtocol(
     override val statistics: Statistics get() = if (dnsStarted) xray.statistics else primary.statistics
     override val migrationObservation: String? get() = if (primaryRetired) null else primary.migrationObservation
     override val migrationCleanupObservation: String? get() {
+        if (primaryReconnectInFlight) return null
         if (!primaryRetired) return primary.migrationCleanupObservation
         val id = identity ?: return null
         if (!cleanupConfirmed || active) return null
@@ -105,6 +110,7 @@ internal class DnsFallbackProtocol(
         return ownedVpnNetwork() != null
     }
     override fun readNativeIdleObservation(): NativeIdleObservation {
+        if (primaryReconnectInFlight) return NativeIdleObservation(NativeIdleState.UNKNOWN, dnsOwner.currentGeneration())
         if (!primaryRetired) return primary.readNativeIdleObservation()
         return NativeIdleObservation(when {
             active -> NativeIdleState.ACTIVE
@@ -128,13 +134,42 @@ internal class DnsFallbackProtocol(
         .put("nativeGeneration", dnsOwner.currentGeneration().toString()).toString()
     fun protocolLabel(primaryLabel: String?): String? = if (dnsStarted) "${primaryLabel ?: "VPN"} + DNS" else primaryLabel
 
+    // A StateFlow collector remembers its last emission. Re-subscribing after each
+    // native start also covers CONNECTED -> RECONNECTING -> CONNECTED conflation.
+    private fun detachPrimaryLocked(): Job? {
+        ++primaryGeneration
+        return primaryObserver.also { primaryObserver = null }
+    }
+
+    private fun observePrimary(scope: CoroutineScope, ownedTicket: Long, generation: Long, initial: ProtocolState) {
+        var expected = initial
+        val observer = scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            primaryState.collect { current ->
+                synchronized(lifecycle) {
+                    if (!isActive ||
+                        generation != primaryGeneration || !policy.current(ownedTicket) || primaryRetired ||
+                        primaryState.value != current || expected == ProtocolState.DISCONNECTING ||
+                        expected == ProtocolState.DISCONNECTED) return@collect
+                    if (state.compareAndSet(expected, current)) expected = current
+                }
+            }
+        }
+        val keep = synchronized(lifecycle) {
+            if (generation == primaryGeneration && policy.current(ownedTicket) && !primaryRetired) {
+                primaryObserver = observer
+                true
+            } else false
+        }
+        if (!keep) observer.cancel()
+    }
+
     override fun internalInit() {
         primary.initialize(context, primaryState, onError)
     }
 
     override suspend fun startVpn(config: JSONObject, vpnBuilder: VpnService.Builder, protect: (Int) -> Boolean) {
         synchronized(lifecycle) {
-            if (active) throw VpnStartException("DNS fallback session already active")
+            if (active || primaryReconnectInFlight) throw VpnStartException("DNS fallback session already active")
             identity = NativeSessionIdentity(config.optString("nativeServiceInstanceId"), config.optString("nativeServiceActivationId"), config.optString("migrationConnectionNonce"))
             require(identity?.valid() == true)
             originalConfig = JSONObject(config.toString()); protectSocket = protect
@@ -144,17 +179,14 @@ internal class DnsFallbackProtocol(
             ticket = policy.begin(SystemClock.elapsedRealtime()); active = true
         }
         val ownedTicket = ticket
+        val initialGeneration = synchronized(lifecycle) { primaryGeneration }
         primaryState.value = ProtocolState.CONNECTING
         try { primary.startVpn(config, vpnBuilder, protect) }
         catch (e: Exception) { active = false; policy.stop(); throw e }
         if (!policy.current(ownedTicket)) return
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         workers = scope
-        scope.launch {
-            primaryState.collect { current ->
-                if (policy.current(ownedTicket) && !primaryRetired) state.value = current
-            }
-        }
+        observePrimary(scope, ownedTicket, initialGeneration, ProtocolState.CONNECTING)
         monitor = scope.launch {
             while (policy.current(ownedTicket)) {
                 delay(5000)
@@ -323,7 +355,14 @@ internal class DnsFallbackProtocol(
             Log.i("DnsFallback", "Switch requested reason=primary_unreachable authenticatedDns=true")
             // No pre-handover binding may commit after native TUN replacement begins.
             // Publish the effective mode before the state event can reach the Activity/Qt queue.
-            if (!dnsStarted) primaryRetired = true
+            if (!dnsStarted) synchronized(lifecycle) {
+                if (!policy.current(ownedTicket)) return
+                // Never retire a handle behind a reconnect admitted on another dispatcher.
+                // Fail before native replacement so the ordinary retry and relay cleanup run.
+                if (primaryReconnectInFlight) throw VpnStartException("primary_reconnect_pending")
+                primaryRetired = true
+                detachPrimaryLocked()
+            }?.cancel()
             nativeReplacementStarted = true
             val replacementGeneration = dnsOwner.invalidateNative()
             state.value = ProtocolState.RECONNECTING
@@ -424,11 +463,21 @@ internal class DnsFallbackProtocol(
             // Service reconnect changes the outer state only. Reset the private
             // StateFlow so the backend's next CONNECTED is a fresh observation.
             val reconnectTicket = ticket
-            primaryState.value = ProtocolState.RECONNECTING
-            primary.reconnectVpn(vpnBuilder, protect)
-            // A fast backend may complete before the collector runs and conflate
-            // both values. Publish its current observation, never assume success.
-            if (policy.current(reconnectTicket) && !primaryRetired) state.value = primaryState.value
+            val (scope, oldObserver, generation) = synchronized(lifecycle) {
+                val owner = workers ?: return
+                if (!policy.current(reconnectTicket) || primaryRetired || primaryReconnectInFlight ||
+                    state.value != ProtocolState.RECONNECTING) return
+                primaryReconnectInFlight = true
+                Triple(owner, detachPrimaryLocked(), primaryGeneration)
+            }
+            try {
+                oldObserver?.cancel()
+                primaryState.value = ProtocolState.RECONNECTING
+                primary.reconnectVpn(vpnBuilder, protect)
+                observePrimary(scope, reconnectTicket, generation, ProtocolState.RECONNECTING)
+            } finally {
+                synchronized(lifecycle) { primaryReconnectInFlight = false }
+            }
         }
     }
 
@@ -445,7 +494,7 @@ internal class DnsFallbackProtocol(
         if (joined) { workers?.cancel(); workers = null; monitor = null }
         val dnsClosed = joined && (!dnsStarted || runCatching { xray.stopVpnVerified() }.getOrDefault(false))
         if (dnsClosed) dnsStarted = false
-        val primaryClosed = joined && runCatching {
+        val primaryClosed = joined && !primaryReconnectInFlight && runCatching {
             primary.stopVpn()
             // A cancelled wrapper may never have reached its primary start. Only
             // the primary's pristine guard can author the exact retirement receipt.

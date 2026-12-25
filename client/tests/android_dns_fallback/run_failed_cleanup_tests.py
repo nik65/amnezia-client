@@ -64,7 +64,7 @@ private class Fixture {
  fun create(){candidate=DnsFallbackTransport(events);pendingTransport=candidate;owned.add(candidate!!)}
 }
 private class StopFixture {
- val events=mutableListOf<String>();val lifecycle=Any();var active=true;var joinedResult=true
+ val events=mutableListOf<String>();val lifecycle=Any();var active=true;var joinedResult=true;var primaryReconnectInFlight=false
  var dnsStarted=true;var primaryRetired=true;var stopResult=true;var stopThrows=false;var cleanupConfirmed=false;var reason=""
  val state=Fixture.State()
  var originalConfig:JSONObject?=null;var identity:Any?=null
@@ -129,6 +129,9 @@ fun main(){
  check(!unjoined.cleanupConfirmed && unjoined.events.isEmpty() && unjoined.ownedTransports.size==2)
  check(unjoined.monitor===exactJob && unjoined.workers===exactWorkers && exactWorkers?.cancelled==false)
  unjoined.joinedResult=true;unjoined.stopVpn();check(unjoined.cleanupConfirmed && unjoined.monitor==null && unjoined.workers==null);checks++
+ val busy=StopFixture();busy.dnsStarted=false;busy.primaryRetired=false;busy.primaryReconnectInFlight=true
+ busy.stopVpn();check(!busy.cleanupConfirmed && "primaryStop" !in busy.events)
+ busy.primaryReconnectInFlight=false;busy.stopVpn();check(busy.cleanupConfirmed && "primaryStop" in busy.events);checks++
  val terminalThrows=StopFixture();terminalThrows.create();terminalThrows.stopThrows=true;terminalThrows.stopVpn()
  check(!terminalThrows.cleanupConfirmed && terminalThrows.dnsStarted && terminalThrows.ownedTransports.size==2)
  terminalThrows.stopThrows=false;terminalThrows.stopVpn();check(terminalThrows.cleanupConfirmed);checks++
