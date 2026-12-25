@@ -79,7 +79,10 @@ class Fixture {
  var restoreQueries=0;var discoveryQueries=0
  fun updateControlBinding() {};fun invalidateDiscoveryGrants() {};fun discoveryStateIdle()=true
  fun stopService() {stops++};fun remoteLogHealthSnapshot()="{}"
- fun requestDiscoveryStatus(requester:Messenger,id:String?,generation:String?) {discoveryQueries++}
+ var lastDiscoveryComponent:String?=null
+ fun requestDiscoveryStatus(requester:Messenger,id:String?,generation:String?,startComponent:String?) {
+  discoveryQueries++;lastDiscoveryComponent=startComponent
+ }
  fun requestBoundRestoreStatus(requester:Messenger,id:String,generation:String) {restoreQueries++}
 '''.replace("val vpnProto:Nothing?=null", "class Vpn(val protocol:Protocol);val vpnProto:Vpn?=null")
 for action, name in [("REGISTER_CLIENT", "register"), ("UNREGISTER_CLIENT", "unregister"), ("REQUEST_STATUS", "status")]:
@@ -98,7 +101,11 @@ fun main()=runBlocking {
  val receiver=Messenger();val registered=Message().apply{replyTo=receiver}
  f.register(registered);check(f.clientMessengers.size==1)
  f.status(Message().apply{replyTo=receiver;data.putString("restoreRequestId","id");data.putString("restoreBindingGeneration","1")});check(f.restoreQueries==1)
- f.status(Message().apply{replyTo=receiver;data.putString("discoveryRequestId","id")});check(f.discoveryQueries==1)
+ val component="org.amnezia.vpn/.AwgService"
+ f.status(Message().apply{replyTo=receiver;data.putString("discoveryRequestId","id");data.putString("discoveryStartComponent",component)})
+ check(f.discoveryQueries==1&&f.lastDiscoveryComponent==component)
+ f.status(Message().apply{replyTo=receiver;data.putString("discoveryRequestId","id")})
+ check(f.discoveryQueries==2&&f.lastDiscoveryComponent==null)
  val protocol=Protocol();f.activeNativeSession=Session(protocol)
  val request=Message().apply{replyTo=receiver};f.status(request)
  check(protocol.entered.await(5,TimeUnit.SECONDS));request.replyTo=null;request.data=Bundle();protocol.release.countDown()

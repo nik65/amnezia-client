@@ -77,6 +77,13 @@ class NativeBindingWiring(unittest.TestCase):
  def test_old_handshake_commit_has_generation_and_active_fence(self):
   w=text(WIRE);section=w[w.index("private fun launchStatusJob()"):w.index("private fun getLastHandshake()")]
   self.assertEqual(3,section.count("expectedStatusGeneration != statusJobGeneration"))
-  self.assertIn("state.value = UNKNOWN",section);self.assertIn("state.value = nextState",section)
+  self.assertEqual(3,section.count("expectedHandle != tunnelHandle || statusFlow !== state"))
+  self.assertIn("expectedState != ProtocolState.CONNECTING && expectedState != ProtocolState.RECONNECTING",section)
+  self.assertLess(section.index("if (statusFlow.value != expectedState) return@launch"),section.index("getLastHandshake()"))
+  self.assertIn("if (!statusFlow.compareAndSet(expectedState, UNKNOWN)) return@launch",section)
+  self.assertIn("if (!statusFlow.compareAndSet(expectedState, nextState)) return@launch",section)
+  self.assertEqual(2,section.count("statusFlow.compareAndSet("))
+  self.assertNotIn("state.value =",section)
+  self.assertNotIn("statusFlow.value =",section)
   self.assertIn("++statusJobGeneration",w[w.index("private fun turnOffVpn()"):w.index("override fun readRestoredSessionBinding()")])
 if __name__=="__main__":unittest.main()

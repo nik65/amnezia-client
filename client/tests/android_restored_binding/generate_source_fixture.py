@@ -24,7 +24,7 @@ def block(marker):
 markers=['override val migrationCleanupObservation:', 'override val migrationObservation:', 'override val statistics:', 'override suspend fun startVpn(', 'private fun getLastHandshake()', 'private fun launchStatusJob()', 'private fun turnOffVpn()', 'override fun stopVpn()', 'override fun reconnectVpn(', 'override fun readRestoredSessionBinding()', 'override fun stopVpnIfBound(']
 # expression-body stopIfBound contains a lambda and the extractor includes it through the matching brace.
 actual='\n'.join(block(m) for m in markers)
-handshake_helpers=s[s.index('internal fun wireguardStateForHandshake'):s.index('open class Wireguard :')].replace('internal fun','private fun')
+handshake_helpers=s[s.index('internal fun parseLastHandshakeTime'):s.index('open class Wireguard :')].replace('internal fun','private fun')
 reset_start=s.index('            cleanedNonce = \"\"',s.index('            val fd = tunFd.detachFd()'))
 reset=s[reset_start:s.index('            tunnelHandle = try {',reset_start)]
 prefix=r"""
@@ -35,13 +35,13 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 private const val TAG="owned-native-fixture"
-private enum class State {DISCONNECTED,CONNECTED,UNKNOWN}
+private enum class State {DISCONNECTED,CONNECTED,UNKNOWN,CONNECTING,RECONNECTING,DISCONNECTING}
 private typealias ProtocolState=State
 private val CONNECTED=State.CONNECTED
 private val UNKNOWN=State.UNKNOWN
 private const val MAX_UNREADABLE_HANDSHAKE_READS=5
 private val DISCONNECTED=State.DISCONNECTED
-private class FakeState {@Volatile var value=DISCONNECTED}
+private typealias FakeState=kotlinx.coroutines.flow.MutableStateFlow<State>
 private class FakeJob {fun cancel(){}}
 private class Address {val isIpv4=true;override fun toString()="10.0.0.2/32"}
 private class WireguardConfig {val publicKeyHex="00".repeat(32);val addresses=listOf(Address())}
@@ -63,17 +63,27 @@ private class LargeRouteEstablishment(context:Any) {
  }
 }
 private object Log {@Volatile var afterHandshake:(()->Unit)?=null;fun d(tag:String,message:String){check(tag.isNotEmpty()&&message.isNotEmpty())};fun v(tag:String,message:String){check(tag.isNotEmpty()&&message.isNotEmpty());val callback=afterHandshake;afterHandshake=null;callback?.invoke()};fun e(tag:String,message:String){check(tag.isNotEmpty()&&message.isNotEmpty())};fun w(tag:String,message:String){check(tag.isNotEmpty()&&message.isNotEmpty())}}
+// Only the native read and time are simulated; the exact status loop is extracted above.
+private class PollClock(val ready:Long,val cost:Long,val unreadable:Int,var late:Long=0) {
+ var ms=0L
+ val starts=mutableListOf<Long>()
+ fun read():String {
+  starts.add(ms);check(starts.size<=20)
+  ms+=cost
+  return when {starts.size<=unreadable->"invalid";ms>=ready->"1";else->"0"}
+ }
+}
 private object GoBackend {
+ var clock:PollClock?=null
  var active=false
  var handshake="1"
  var beforeStart:(()->Unit)?=null
  fun awgTurnOff(handle:Int){check(handle==42);active=false}
- fun awgGetConfig(handle:Int):String?=if(active&&handle==42)"public_key=${"00".repeat(32)}\nlast_handshake_time_sec=$handshake\nrx_bytes=1\ntx_bytes=2" else null
+ fun awgGetConfig(handle:Int):String?=if(active&&handle==42)"public_key=${"00".repeat(32)}\nlast_handshake_time_sec=${clock?.read()?:handshake}\nrx_bytes=1\ntx_bytes=2" else null
  fun awgGetSocketV4(handle:Int)=if(active&&handle==42)10 else -1
  fun awgGetSocketV6(handle:Int)=if(active&&handle==42)11 else -1
  fun awgVersion()="owned-fake"
 }
-private fun parseLastHandshakeTime(value:String?):Long?=value?.lineSequence()?.firstOrNull{it.startsWith("last_handshake_time_sec=")}?.substringAfter('=')?.toLongOrNull()
 private class Statistics {
  fun setRxBytes(value:Long){check(value>=0)};fun setTxBytes(value:Long){check(value>=0)}
  companion object {val EMPTY_STATISTICS=Statistics();fun build(block:Statistics.()->Unit)=Statistics().apply(block)}
@@ -95,14 +105,37 @@ private class ActualWireguard {
  private val scope=CoroutineScope(SupervisorJob()+Dispatchers.Default)
  private var statusJob:Job?=null
  private var statusJobGeneration=0L
- private val state=FakeState()
+ private var state:FakeState=kotlinx.coroutines.flow.MutableStateFlow(DISCONNECTED)
+ fun serviceState(value:State) {state.value=value}
+ fun rebindFlow() {state=kotlinx.coroutines.flow.MutableStateFlow(State.CONNECTING)}
+ fun stopIntentBeforeFirstRead()=nativeSessionGuard.locked {
+  val job=startStatusFixture()
+  serviceState(State.DISCONNECTING)
+  job
+ }
+ private object System {
+  fun nanoTime()=GoBackend.clock?.let { it.ms*1_000_000L } ?: java.lang.System.nanoTime()
+ }
+ private suspend fun delay(ms:Long) {
+  val clock=GoBackend.clock ?: return kotlinx.coroutines.delay(ms)
+  check(ms>=100L)
+  clock.ms+=ms+clock.late
+  clock.late=0
+ }
  fun startStatusFixture()=nativeSessionGuard.locked {launchStatusJob();statusJob!!}
  fun statusValue()=state.value
+ fun simulateHandleChange(value:Int)=nativeSessionGuard.locked {tunnelHandle=value}
+ fun stopBeforeFirstRead()=nativeSessionGuard.locked {
+  val job=startStatusFixture()
+  stopVpn()
+  job
+ }
  fun currentStatusJob()=nativeSessionGuard.locked {statusJob}
  fun closeFixture(){scope.cancel()}
  private fun parseConfig(config:JSONObject):WireguardConfig {check(config.optString("protocol","")=="AWG");return WireguardConfig()}
  private fun start(config:WireguardConfig,builder:Builder,protect:(Int)->Boolean,stopExistingVpn:Boolean=false,establishedTun:ParcelFileDescriptor?=null){
   check(config.publicKeyHex.isNotEmpty());check(builder.javaClass.simpleName.isNotEmpty());check(protect(1));if(stopExistingVpn&&tunnelHandle>=0)turnOffVpn();ACTUAL_NATIVE_START_RESET
+  state.value=if(stopExistingVpn)State.RECONNECTING else State.CONNECTING
   tunnelHandle=42;GoBackend.beforeStart?.invoke();GoBackend.active=true
  }
 """
@@ -144,7 +177,7 @@ fun runActualNativeFixture(){runBlocking {
  val stopper=thread {actual.stopVpn();stopDone.countDown()}
  check(!readerDone.await(30,TimeUnit.MILLISECONDS)&&!stopDone.await(30,TimeUnit.MILLISECONDS))
  release.countDown();starter.join();reader.join();stopper.join();GoBackend.beforeStart=null
- for(oldHandshake in listOf("invalid","-1")){
+ for(oldHandshake in listOf("invalid","-1","1")){
   actual.startVpn(cfg(old),Builder()){true};GoBackend.handshake=oldHandshake
   val paused=CountDownLatch(1);val resume=CountDownLatch(1)
   Log.afterHandshake={paused.countDown();check(resume.await(5,TimeUnit.SECONDS))}
@@ -154,9 +187,105 @@ fun runActualNativeFixture(){runBlocking {
   if(oldHandshake=="invalid")withTimeout(3000){replacement.join()}
   resume.countDown();withTimeout(3000){oldJob.join()}
   if(oldHandshake=="invalid")check(actual.statusValue()==CONNECTED){"old cancelled status job overwrote replacement state"}
-  else check(actual.statusValue()!=UNKNOWN&&actual.currentStatusJob()===replacement){"old terminal status job cleared replacement owner"}
+  else check(actual.statusValue()==State.CONNECTING&&actual.currentStatusJob()===replacement){"old terminal status job cleared replacement owner"}
   actual.stopVpn()
  }
+ // The service can mark DISCONNECTING before its stop coroutine takes the native lock.
+ for(answer in listOf("1","invalid","0")) {
+  for(terminal in listOf(State.DISCONNECTING,DISCONNECTED)) {
+   actual.startVpn(cfg(old),Builder()){true}
+   GoBackend.handshake=answer
+   val stopped=PollClock(0,0,if(answer=="invalid") 5 else 0)
+   Log.afterHandshake={actual.serviceState(terminal);GoBackend.clock=stopped}
+   val observer=actual.startStatusFixture()
+   withTimeout(3000){observer.join()}
+   GoBackend.clock=null
+   check(!observer.isCancelled&&actual.statusValue()==terminal&&stopped.starts.isEmpty()){
+     "stale $answer after service $terminal: state=${actual.statusValue()} moreReads=${stopped.starts}"
+   }
+   actual.stopVpn()
+  }
+ }
+ actual.startVpn(cfg(old),Builder()){true}
+ GoBackend.handshake="1"
+ val beforeRead=PollClock(0,0,0);GoBackend.clock=beforeRead
+ val pending=actual.stopIntentBeforeFirstRead()
+ withTimeout(3000){pending.join()};GoBackend.clock=null
+ check(beforeRead.starts.isEmpty()&&actual.statusValue()==State.DISCONNECTING)
+ actual.stopVpn()
+ actual.startVpn(cfg(old),Builder()){true}
+ Log.afterHandshake={actual.rebindFlow()}
+ val rebound=actual.startStatusFixture();withTimeout(3000){rebound.join()}
+ check(actual.statusValue()==State.CONNECTING)
+ actual.stopVpn()
+ actual.startVpn(cfg(old),Builder()){true}
+ actual.serviceState(State.RECONNECTING)
+ val reconnect=actual.startStatusFixture();withTimeout(3000){reconnect.join()}
+ check(actual.statusValue()==CONNECTED)
+ actual.stopVpn()
+ println("Service stop intent before native read and after zero/positive/unreadable; rebound flow; reconnect PASS")
+ // New status owner with the same flow, same state and same handle number.
+ // Leave the old job active here to exercise its generation fence in isolation.
+ actual.startVpn(cfg(old),Builder()){true}
+ GoBackend.handshake="1"
+ val enteredOld=CountDownLatch(1);val returnOld=CountDownLatch(1)
+ Log.afterHandshake={enteredOld.countDown();check(returnOld.await(5,TimeUnit.SECONDS))}
+ val oldPositive=actual.startStatusFixture();check(enteredOld.await(3,TimeUnit.SECONDS))
+ actual.serviceState(State.DISCONNECTING);actual.serviceState(State.CONNECTING)
+ GoBackend.handshake="0"
+ val current=actual.startStatusFixture()
+ returnOld.countDown();withTimeout(3000){oldPositive.join()}
+ check(!oldPositive.isCancelled&&actual.statusValue()==State.CONNECTING&&actual.currentStatusJob()===current){
+  "older generation overwrote newer status owner"
+ }
+ actual.stopVpn()
+ println("Reused handle with newer status generation rejected old positive PASS")
+ suspend fun sample(ready:Long,cost:Long=0,unreadable:Int=0,late:Long=0):List<Long> {
+  val clock=PollClock(ready,cost,unreadable,late)
+  actual.startVpn(cfg(old),Builder()){true}
+  GoBackend.clock=clock
+  val job=actual.startStatusFixture()
+  withTimeout(3000){job.join()}
+  GoBackend.clock=null
+  check(!job.isCancelled)
+  check(actual.statusValue()==if(unreadable>=5) UNKNOWN else CONNECTED)
+  println("fake clock ready=$ready cost=$cost unreadable=$unreadable late=$late starts=${clock.starts} observed=${clock.ms}")
+  actual.stopVpn()
+  return clock.starts
+ }
+ val immediate=sample(0)
+ val early=sample(51)
+ val later=sample(1740)
+ val steady=sample(3999)
+ val slow=sample(2001,370)
+ val verySlow=sample(2500,2100)
+ val unreadable=sample(1500,0,1)
+ val failed=sample(0,0,5)
+ val overslept=sample(1700,late=1330)
+ check(immediate==listOf(0L))
+ check(early==listOf(0L,125L)){"first real positive should be observed at 125ms: $early"}
+ val fast=listOf(0L,125L,250L,500L,750L,1000L,1500L,2000L)
+ check(later==fast && steady==fast+listOf(3000L,4000L))
+ check(slow==listOf(0L,500L,1000L,1500L,2000L) && verySlow==listOf(0L,3100L))
+ check(unreadable==listOf(0L,1000L,2000L) && failed==listOf(0L,1000L,2000L,3000L,4000L))
+ check(overslept==listOf(0L,1455L,2000L))
+ actual.startVpn(cfg(old),Builder()){true}
+ val noReads=PollClock(0,0,0)
+ GoBackend.clock=noReads
+ val cancelled=actual.stopBeforeFirstRead()
+ withTimeout(3000){cancelled.join()}
+ GoBackend.clock=null
+ check(cancelled.isCancelled&&noReads.starts.isEmpty()&&actual.statusValue()==DISCONNECTED)
+ // Change the handle alone between native read and commit, leaving the job active.
+ actual.startVpn(cfg(old),Builder()){true}
+ GoBackend.handshake="1"
+ val held=CountDownLatch(1);val unblock=CountDownLatch(1)
+ Log.afterHandshake={held.countDown();check(unblock.await(5,TimeUnit.SECONDS))}
+ val stale=actual.startStatusFixture();check(held.await(3,TimeUnit.SECONDS))
+ actual.simulateHandleChange(43);unblock.countDown();withTimeout(3000){stale.join()}
+ check(!stale.isCancelled&&actual.statusValue()==State.CONNECTING){"retired handle published CONNECTED"}
+ actual.simulateHandleChange(42);actual.stopVpn()
+ println("Queued stop: zero reads; stale handle: no CONNECTED; oversleep: no catch-up PASS")
  actual.closeFixture()
  println("Actual Wireguard extracted lifecycle/staged-start-cancel/read-vs-two-writers/old-status-commit/binding/conditional-stop fixture PASS")
 }}
@@ -248,8 +377,12 @@ fun runActualServiceFixture()=runBlocking {
 activity=(Path(sys.argv[4]) if len(sys.argv)>4 else root/'client/android/src/org/amnezia/vpn/AmneziaActivity.kt').read_text(encoding='utf-8')
 s=activity
 activityMethods='\n'.join(block(m).replace('private fun','fun',1) for m in ['private fun invalidateRestoreRequest()', 'private fun observeDnsTransportStatus(', 'private fun notifyNativeSessionObservedWhenQtReady(', 'private fun notifyServiceDisconnectedWhenQtReady()', 'private fun notifyRestoreServiceReadyWhenQtReady()', 'fun qtAndroidControllerInitialized()', 'fun requestRestoreStatus(', 'fun stopBound(', 'private fun adoptConnectedService(', 'private fun doUnbindService()'])
+activityMethods+='\n'+block('private fun deliverPendingControlStop(')
 # Control binding callbacks moved into per-bind closure; compile their real signatures/bodies.
 s=block('private fun doBindService()')
+# The extracted callbacks are class methods here, so the fake bind captures
+# their production per-bind value before the synthetic connection callback.
+issued_start=next(line.strip() for line in s.splitlines() if line.strip().startswith('val issuedStart = '))
 activityMethods+='\n'+'\n'.join(block(m) for m in ['override fun onServiceConnected(', 'override fun onServiceDisconnected(', 'override fun onBindingDied('])
 s=activity
 status=block('ServiceEvent.STATUS ->').replace('ServiceEvent.','ActivityEvent.')
@@ -338,6 +471,12 @@ private class ActualActivity {
  private var activeServiceConnection:Any?=serviceConnection
  private var boundServiceComponent:ComponentName?=null
  private var pendingControlComponent:ComponentName?=null
+ ACTUAL_PENDING_CONTROL_START
+ private var issuedStart:PendingControlStart?=null
+ private fun captureControlStart() {
+  ACTUAL_ISSUED_START
+  this.issuedStart=issuedStart
+ }
  private val discoveryGeneration=1L
  private val discoveryPhase="UNCERTAIN"
  private fun requestDiscoveryProbe(attempt:FixtureAttempt){}
@@ -354,8 +493,8 @@ private class ActualActivity {
  private fun ownServiceInventory():List<ComponentName>?=emptyList()
 
  private var unbinds=0
- private fun doBindService(){isInBoundState=true}
- fun actualConnected()=runBlocking(dispatcher){activeServiceConnection=this@ActualActivity;isInBoundState=true;onServiceConnected(ComponentName(AwgService::class.java.name),IBinder())}
+ private fun doBindService(){captureControlStart();isInBoundState=true}
+ fun actualConnected()=runBlocking(dispatcher){activeServiceConnection=this@ActualActivity;doBindService();onServiceConnected(ComponentName(AwgService::class.java.name),IBinder())}
  fun disconnectedCallback()=runBlocking(dispatcher){onServiceDisconnected(null)}
  fun bindingDiedCallback()=runBlocking(dispatcher){onBindingDied(null)}
  fun deadCallback()=runBlocking(dispatcher){onDeadObjectExceptionFixture()}
@@ -428,4 +567,9 @@ fun runActualActivityFixture()=runBlocking {
  lifecycle.close();println("Actual Activity callback-signatures/pending-unbind/Qt-ready/deferred-disconnect/challenge/native-observation/old-Binder/stale-status/stopBound fixture PASS")
 }
 """
+pending_control_start='\n '.join(
+    next(line.strip() for line in activity.splitlines() if line.strip().startswith(marker))
+    for marker in ('private data class PendingControlStart(', 'private var pendingControlStart:')
+)
+activityPrefix=activityPrefix.replace('ACTUAL_PENDING_CONTROL_START',pending_control_start).replace('ACTUAL_ISSUED_START',issued_start)
 (out/'ActualActivity.kt').write_text(activityPrefix+activityMethods+'\nfun handleStatus(event:ActivityEvent,msg:ActivityMessage){when(event){'+status+'}}\n'+activityPost,encoding='utf-8')

@@ -411,19 +411,33 @@ open class Wireguard : Protocol() {
     private fun launchStatusJob() {
         Log.d(TAG, "Launch status job")
         val expectedStatusGeneration = ++statusJobGeneration
+        val expectedHandle = tunnelHandle
+        val statusFlow = state
+        var expectedState = statusFlow.value
         statusJob = scope.launch {
+            if (expectedState != ProtocolState.CONNECTING && expectedState != ProtocolState.RECONNECTING)
+                return@launch
+            // Extra reads only while a freshly protected tunnel reports zero.
+            val started = System.nanoTime()
+            val earlyReadsMs = longArrayOf(125, 250, 500, 750, 1000, 1500, 2000)
+            var nextRead = 0
             var unreadableHandshakeReads = 0
             while (true) {
                 val lastHandshake = nativeSessionGuard.locked {
-                    if (!isActive || expectedStatusGeneration != statusJobGeneration) return@launch
+                    if (!isActive || expectedStatusGeneration != statusJobGeneration ||
+                        expectedHandle != tunnelHandle || statusFlow !== state) return@launch
+                    if (statusFlow.value != expectedState) return@launch
                     getLastHandshake()
                 }
                 Log.v(TAG, "lastHandshake=$lastHandshake")
                 if (lastHandshake == -2L) {
+                    nextRead = earlyReadsMs.size
                     unreadableHandshakeReads++
                     nativeSessionGuard.locked {
-                        if (!isActive || expectedStatusGeneration != statusJobGeneration) return@launch
-                        state.value = UNKNOWN
+                        if (!isActive || expectedStatusGeneration != statusJobGeneration ||
+                            expectedHandle != tunnelHandle || statusFlow !== state) return@launch
+                        if (!statusFlow.compareAndSet(expectedState, UNKNOWN)) return@launch
+                        expectedState = UNKNOWN
                     }
                     if (shouldRetryHandshakeRead(lastHandshake, unreadableHandshakeReads)) {
                         delay(1000)
@@ -433,14 +447,28 @@ open class Wireguard : Protocol() {
                     unreadableHandshakeReads = 0
                 }
                 when (val nextState = wireguardStateForHandshake(lastHandshake)) {
-                    null -> delay(1000)
+                    null -> {
+                        var waitMs = 1000L
+                        if (nextRead < earlyReadsMs.size) {
+                            val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+                            // Never race to catch up after a slow UAPI read or a delayed wakeup.
+                            while (nextRead < earlyReadsMs.size && earlyReadsMs[nextRead] - elapsedMs < 100L)
+                                nextRead++
+                            if (nextRead < earlyReadsMs.size)
+                                waitMs = earlyReadsMs[nextRead++] - elapsedMs
+                        }
+                        delay(waitMs)
+                    }
                     else -> {
                         if (nextState == UNKNOWN) {
                             Log.w(TAG, "Unable to determine WireGuard handshake state")
                         }
                         nativeSessionGuard.locked {
-                            if (!isActive || expectedStatusGeneration != statusJobGeneration) return@launch
-                            state.value = nextState
+                            if (!isActive || expectedStatusGeneration != statusJobGeneration ||
+                                expectedHandle != tunnelHandle || statusFlow !== state) return@launch
+                            // A service stop may already have published DISCONNECTING
+                            // while its native teardown is waiting for this monitor.
+                            if (!statusFlow.compareAndSet(expectedState, nextState)) return@launch
                             statusJob = null
                         }
                         break
